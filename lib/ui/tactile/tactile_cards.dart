@@ -1,0 +1,790 @@
+import 'package:flutter/material.dart';
+
+import '../visual_theme.dart';
+import '../trials.dart';
+import 'glyph_text.dart';
+import 'tactile_palette.dart';
+
+/// Card art ratio shared with the classic PNGs (300 x 450).
+const double kTactileCardAspect = 300 / 450;
+
+/// Numeric value of a card asset name ('2'..'14', 'j', 'q', 'k', 'a').
+int? tactileCardNumber(String value) {
+  switch (value.toLowerCase()) {
+    case 'j':
+      return 11;
+    case 'q':
+      return 12;
+    case 'k':
+      return 13;
+    case 'a':
+      return 14;
+  }
+  return int.tryParse(value);
+}
+
+/// Big numeral, corner index and optional caption for a card value.
+///
+/// Display only. The joker always reads "0.5" (its game value stays 0.5).
+/// An unresolved ace (`'a'`) reads "1(4)"; once the player has chosen 1 or 14
+/// (hand swipe or a card on the field) the face shows that chosen number.
+({String big, String index, String? caption, Color color}) tactileCardLabel(
+    String value, bool isJoker) {
+  if (isJoker || value.toLowerCase() == 'jkr') {
+    return (big: '0.5', index: 'J', caption: null, color: TactilePalette.coral);
+  }
+  final v = value.toLowerCase();
+  if (v == 'a') {
+    return (big: '1(4)', index: '1(4)', caption: null, color: TactilePalette.numeral(14));
+  }
+  final n = tactileCardNumber(v);
+  if (n == null) {
+    return (big: value.toUpperCase(), index: value.toUpperCase(), caption: null, color: TactilePalette.ink);
+  }
+  return (big: '$n', index: '$n', caption: null, color: TactilePalette.numeral(n));
+}
+
+/// A face-up Tactile card: cream slab, plum outline, hard shadow, cel bands
+/// and a Balatro numeral in the value's colour.
+class TactileCardFace extends StatelessWidget {
+  const TactileCardFace({
+    super.key,
+    required this.value,
+    this.isJoker = false,
+    this.inverted = false,
+    this.wearEquip = false,
+    this.equippedId,
+  });
+
+  final String value;
+  final bool isJoker;
+
+  /// The numeral's colour fills the card, and the cream card fills the numeral.
+  final bool inverted;
+
+  /// Wear this device's equipped inversion.
+  final bool wearEquip;
+
+  /// Invert this face for a specific player's equipped card, even when this
+  /// device has not unlocked it.
+  final String? equippedId;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = tactileCardLabel(value, isJoker);
+    final showInverted = inverted ||
+        (wearEquip && InversionEquip.matchesCard(value, isJoker: isJoker)) ||
+        InversionEquip.cardMatches(equippedId, value, isJoker: isJoker);
+    final numberColor = showInverted ? TactilePalette.cream : label.color;
+    final fill = showInverted ? label.color : TactilePalette.cream;
+    return Center(
+      child: AspectRatio(
+        aspectRatio: kTactileCardAspect,
+        child: LayoutBuilder(builder: (context, c) {
+          final w = c.maxWidth;
+          final s = w / 88;
+          final depth = (5 * s).clamp(2.0, 8.0);
+          final bodyH = c.maxHeight - depth;
+          final bigSize = (label.big.length >= 2 ? 40 : 54) * s;
+          final shadows = <Shadow>[
+            Shadow(color: TactilePalette.ink, offset: Offset(0, 3.5 * s)),
+            Shadow(color: TactilePalette.ink, offset: Offset(2.5 * s, 3.5 * s)),
+            Shadow(color: TactilePalette.ink, offset: Offset(-1 * s, 3.5 * s)),
+          ];
+          return CustomPaint(
+            painter: _CardFacePainter(scale: s, depth: depth, fill: fill),
+            child: SizedBox(
+              width: w,
+              height: c.maxHeight,
+              child: Stack(children: [
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  height: bodyH,
+                  child: Center(
+                    child: Padding(
+                      padding: EdgeInsets.only(top: 4 * s),
+                      child: _CondensedNumeral(
+                        label.big,
+                        color: numberColor,
+                        fontSize: bigSize,
+                        cardWidth: w,
+                        shadows: shadows,
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: 8 * s,
+                  top: 6 * s,
+                  child: _Index(label.index, numberColor, s),
+                ),
+                Positioned(
+                  right: 8 * s,
+                  bottom: depth + 6 * s,
+                  child: RotatedBox(quarterTurns: 2, child: _Index(label.index, numberColor, s)),
+                ),
+                if (label.caption != null)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: depth + 10 * s,
+                    child: Text(
+                      label.caption!,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontFamily: GameVisuals.fontFamily,
+                        fontSize: 10 * s,
+                        height: 1,
+                        color: TactilePalette.ink.withValues(alpha: 0.55),
+                      ),
+                    ),
+                  ),
+              ]),
+            ),
+          );
+        }),
+      ),
+    );
+  }
+}
+
+/// Big card numeral, squeezed horizontally so longer labels ("0.5", "1(4)")
+/// share the width and height of a 2-digit face like "10".
+class _CondensedNumeral extends StatelessWidget {
+  const _CondensedNumeral(
+    this.text, {
+    required this.color,
+    required this.fontSize,
+    required this.cardWidth,
+    required this.shadows,
+  });
+
+  final String text;
+  final Color color;
+  final double fontSize;
+  final double cardWidth;
+  final List<Shadow> shadows;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = TextStyle(
+      fontFamily: GameVisuals.fontFamily,
+      fontSize: fontSize,
+      height: 1,
+      color: color,
+      shadows: shadows,
+    );
+    final ref = TextPainter(
+      text: TextSpan(text: '10', style: style),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    final self = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    final child = Text(text, maxLines: 1, style: style);
+    // Fit inside the card face, leaving room for the corner indices, without
+    // ever shrinking a 2-digit numeral. "1(4)" is allowed to run a little
+    // wider than "10" so the parentheses stay readable.
+    final maxWidth = ref.width > cardWidth * 0.78 ? ref.width : cardWidth * 0.78;
+    if (self.width <= maxWidth + 0.5) return child;
+    return SizedBox(
+      width: maxWidth,
+      height: self.height,
+      child: FittedBox(fit: BoxFit.fill, child: child),
+    );
+  }
+}
+
+class _Index extends StatelessWidget {
+  const _Index(this.text, this.color, this.s);
+  final String text;
+  final Color color;
+  final double s;
+
+  @override
+  Widget build(BuildContext context) => Text(
+        text,
+        style: TextStyle(
+          fontFamily: GameVisuals.fontFamily,
+          fontSize: (text.length > 2 ? 8.5 : 13) * s,
+          height: 1,
+          color: color,
+        ),
+      );
+}
+
+class _CardFacePainter extends CustomPainter {
+  _CardFacePainter({required this.scale, required this.depth, required this.fill});
+  final double scale;
+  final double depth;
+  final Color fill;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = scale;
+    final radius = 12 * s;
+    TactilePalette.paintSlab(
+      canvas,
+      size,
+      fill: fill,
+      radius: radius,
+      outline: (3.2 * s).clamp(1.5, 4.0),
+      depth: depth,
+      highlight: const Color(0xCCFFFFFF),
+      shade: const Color(0x38B2803C),
+    );
+    // Inner keyline.
+    final inner = RRect.fromLTRBR(6 * s, 6 * s, size.width - 6 * s, size.height - depth - 6 * s,
+        Radius.circular(8 * s));
+    canvas.drawRRect(
+      inner,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6 * s
+        ..color = TactilePalette.ink.withValues(alpha: 0.12),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_CardFacePainter old) => old.scale != scale || old.depth != depth || old.fill != fill;
+}
+
+/// A locked slot in the Unlocks gallery: the plain cream slab and a lock.
+class TactileLockedFace extends StatelessWidget {
+  const TactileLockedFace({super.key, this.aspect = kTactileCardAspect});
+
+  final double aspect;
+
+  @override
+  Widget build(BuildContext context) {
+    return AspectRatio(
+      aspectRatio: aspect,
+      child: LayoutBuilder(builder: (context, c) {
+        final s = c.maxWidth / 88;
+        final depth = (5 * s).clamp(2.0, 8.0);
+        return CustomPaint(
+          painter: _CardFacePainter(scale: s, depth: depth, fill: TactilePalette.cream),
+          child: Padding(
+            padding: EdgeInsets.only(bottom: depth),
+            child: Center(
+              child: Icon(Icons.lock_rounded, color: TactilePalette.ink, size: 22 * s),
+            ),
+          ),
+        );
+      }),
+    );
+  }
+}
+
+/// Card back variants. Each one is the same slab, brackets and pixel gem.
+/// Sapphire, Emerald, Ruby and Ametrine reuse that gem with their own gradient.
+enum TactileBack { diamond, onyx, amber, amethyst, opal, sapphire, emerald, ruby, ametrine }
+
+class CardbackOption {
+  const CardbackOption({
+    required this.name,
+    required this.asset,
+    required this.back,
+    this.sharpStreak,
+    this.trialStreak,
+  });
+
+  final String name;
+  final String asset;
+  final TactileBack back;
+
+  /// Sharp high-score streak that unlocks this back. Null when it is not a Sharp back.
+  final int? sharpStreak;
+
+  /// Trials win streak that unlocks this back. Null when it is not a Trials back.
+  final int? trialStreak;
+}
+
+const List<CardbackOption> kCardbackOptions = [
+  CardbackOption(name: 'Diamond', asset: 'assets/images/cardback.png', back: TactileBack.diamond),
+  CardbackOption(name: 'Onyx', asset: 'assets/images/cardback2.png', back: TactileBack.onyx, sharpStreak: 3),
+  CardbackOption(name: 'Amber', asset: 'assets/images/cardback3.png', back: TactileBack.amber, sharpStreak: 5),
+  CardbackOption(name: 'Amethyst', asset: 'assets/images/cardback4.png', back: TactileBack.amethyst, sharpStreak: 7),
+  CardbackOption(name: 'Opal', asset: 'assets/images/cardback5.png', back: TactileBack.opal, sharpStreak: 10),
+  CardbackOption(name: 'Emerald', asset: 'assets/images/cardback-emerald.png', back: TactileBack.emerald, trialStreak: 2),
+  CardbackOption(name: 'Sapphire', asset: 'assets/images/cardback-sapphire.png', back: TactileBack.sapphire, trialStreak: 4),
+  CardbackOption(name: 'Ruby', asset: 'assets/images/cardback-ruby.png', back: TactileBack.ruby, trialStreak: 6),
+  CardbackOption(name: 'Ametrine', asset: 'assets/images/cardback-ametrine.png', back: TactileBack.ametrine, trialStreak: 8),
+];
+
+CardbackOption cardbackForName(String? name) {
+  for (final option in kCardbackOptions) {
+    if (option.name == name) return option;
+  }
+  return kCardbackOptions.first;
+}
+
+CardbackOption cardbackForAsset(String? asset) {
+  final a = asset ?? '';
+  for (final option in kCardbackOptions) {
+    final file = option.asset.split('/').last;
+    if (file == 'cardback.png') {
+      if (a.endsWith('/cardback.png') || a == 'cardback.png') return option;
+    } else if (a.endsWith(file)) {
+      return option;
+    }
+  }
+  return kCardbackOptions.first;
+}
+
+TactileBack tactileBackForAsset(String? asset) => cardbackForAsset(asset).back;
+
+String tactileGemAsset(TactileBack b) => 'assets/images/tactile/gem_${b.name}.png';
+
+/// A playmat recolor, framed at the same size and shape as a card back.
+class TactilePlaymatPreview extends StatelessWidget {
+  const TactilePlaymatPreview({super.key, required this.asset});
+
+  final String asset;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(builder: (context, constraints) {
+      final s = constraints.maxWidth / 88;
+      final radius = 12 * s;
+      final outline = (3.2 * s).clamp(1.5, 4.0);
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(radius),
+          border: Border.all(color: TactilePalette.ink, width: outline),
+          image: DecorationImage(
+            image: AssetImage(asset),
+            fit: BoxFit.cover,
+            alignment: Alignment.center,
+          ),
+        ),
+      );
+    });
+  }
+}
+
+/// A face-down Tactile card: near-white card, black corner brackets, the pixel
+/// gem from the matching real card back, cel shade and a hard shadow.
+class TactileCardBack extends StatelessWidget {
+  const TactileCardBack({super.key, this.asset});
+
+  /// The classic card back asset this back stands in for (keeps unlock logic).
+  final String? asset;
+
+  @override
+  Widget build(BuildContext context) {
+    final variant = tactileBackForAsset(asset);
+    return Center(
+      child: AspectRatio(
+        aspectRatio: kTactileCardAspect,
+        child: LayoutBuilder(builder: (context, c) {
+          final w = c.maxWidth;
+          final s = w / 88;
+          final depth = (5 * s).clamp(2.0, 8.0);
+          final bodyH = c.maxHeight - depth;
+          final gemW = w * 0.56;
+          return CustomPaint(
+            painter: _CardBackPainter(variant: variant, scale: s, depth: depth),
+            child: SizedBox(
+              width: w,
+              height: c.maxHeight,
+              child: Stack(children: [
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  height: bodyH,
+                  child: Center(
+                    child: SizedBox(
+                      width: gemW,
+                      height: gemW * 218 / 204,
+                      child: Stack(children: [
+                        Positioned.fill(
+                          top: 3 * s,
+                          bottom: -3 * s,
+                          child: Image.asset(
+                            tactileGemAsset(variant),
+                            color: TactilePalette.ink.withValues(alpha: 0.28),
+                            colorBlendMode: BlendMode.srcIn,
+                            filterQuality: FilterQuality.none,
+                            fit: BoxFit.contain,
+                          ),
+                        ),
+                        Positioned.fill(
+                          child: Image.asset(
+                            tactileGemAsset(variant),
+                            filterQuality: FilterQuality.none,
+                            fit: BoxFit.contain,
+                          ),
+                        ),
+                      ]),
+                    ),
+                  ),
+                ),
+              ]),
+            ),
+          );
+        }),
+      ),
+    );
+  }
+}
+
+class _CardBackPainter extends CustomPainter {
+  _CardBackPainter({required this.variant, required this.scale, required this.depth});
+  final TactileBack variant;
+  final double scale;
+  final double depth;
+
+  static const _fill = {
+    TactileBack.diamond: Color(0xFFEAFBFF),
+    TactileBack.onyx: Color(0xFFE9E8F0),
+    TactileBack.amber: Color(0xFFFFF1DC),
+    TactileBack.amethyst: Color(0xFFF2E8FF),
+    TactileBack.opal: Color(0xFFF6F0FF),
+    TactileBack.sapphire: Color(0xFFFFF0F6),
+    TactileBack.emerald: Color(0xFFEEFFF2),
+    TactileBack.ruby: Color(0xFFFFF0F1),
+    TactileBack.ametrine: Color(0xFFFFF6EC),
+  };
+  static const _band = {
+    TactileBack.diamond: Color(0x3828AAC8),
+    TactileBack.onyx: Color(0x383C3750),
+    TactileBack.amber: Color(0x42F09628),
+    TactileBack.amethyst: Color(0x3D8250E6),
+    TactileBack.opal: Color(0x387878C8),
+    TactileBack.sapphire: Color(0x38FF4FA8),
+    TactileBack.emerald: Color(0x382EE86A),
+    TactileBack.ruby: Color(0x38B0102A),
+    TactileBack.ametrine: Color(0x38FF8A1F),
+  };
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = scale;
+    final radius = 12 * s;
+    final outline = (3.2 * s).clamp(1.5, 4.0);
+    TactilePalette.paintSlab(
+      canvas,
+      size,
+      fill: _fill[variant]!,
+      radius: radius,
+      outline: outline,
+      depth: depth,
+      highlight: const Color(0xE6FFFFFF),
+      shade: _band[variant]!,
+      // highlight 0-21%, tinted band from 79%
+    );
+    final body = RRect.fromLTRBR(0, 0, size.width, size.height - depth, Radius.circular(radius));
+    if (variant == TactileBack.opal) {
+      // Pearly iridescent wash, as on the real Opal back.
+      canvas.save();
+      canvas.clipRRect(body.deflate(outline));
+      canvas.drawRect(
+        body.outerRect,
+        Paint()
+          ..shader = const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0x55FFC0E0), Color(0x55BFE3FF), Color(0x55C6FFD5), Color(0x55FFE59F)],
+            stops: [0, 0.36, 0.64, 1],
+          ).createShader(body.outerRect),
+      );
+      canvas.restore();
+    }
+    if (variant == TactileBack.ametrine) {
+      canvas.save();
+      canvas.clipRRect(body.deflate(outline));
+      canvas.drawRect(
+        body.outerRect,
+        Paint()
+          ..shader = const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0x55FFE14A), Color(0x55FF8A1F), Color(0x557424B8)],
+            stops: [0, 0.48, 1],
+          ).createShader(body.outerRect),
+      );
+      canvas.restore();
+    }
+    // Black corner brackets, like the real card backs.
+    final inset = 8 * s;
+    final len = 13 * s;
+    final t = (3.2 * s).clamp(1.5, 4.0);
+    final p = Paint()..color = TactilePalette.bracket;
+    final l = inset, r = size.width - inset, top = inset, b = size.height - depth - inset;
+    for (final corner in [
+      (l, top, 1.0, 1.0),
+      (r, top, -1.0, 1.0),
+      (l, b, 1.0, -1.0),
+      (r, b, -1.0, -1.0),
+    ]) {
+      final (x, y, dx, dy) = corner;
+      canvas.drawRect(Rect.fromPoints(Offset(x, y), Offset(x + dx * len, y + dy * t)), p);
+      canvas.drawRect(Rect.fromPoints(Offset(x, y), Offset(x + dx * t, y + dy * len)), p);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_CardBackPainter old) =>
+      old.variant != variant || old.scale != scale || old.depth != depth;
+}
+
+/// Label, caption and colour for each modifier.
+({String label, String caption, Color color}) tactileModifierStyle(String type) {
+  switch (type) {
+    case '2x':
+      return (label: '2×', caption: 'DOUBLE', color: TactilePalette.orange);
+    case 'rewind':
+      return (label: 'R', caption: 'REWIND', color: TactilePalette.sky);
+    case 'mulligan':
+      return (label: 'M', caption: 'MULLIGAN', color: TactilePalette.coral);
+    case 'draw1':
+      return (label: 'D', caption: 'DRAW 1', color: TactilePalette.sun);
+    case '-0.5':
+      return (label: '−½', caption: 'MINUS ½', color: TactilePalette.lavender);
+    case '+1.5':
+      return (label: '+1.5', caption: 'PLUS 1.5', color: TactilePalette.mint);
+  }
+  if (type.startsWith('-')) {
+    return (label: '−${type.substring(1)}', caption: 'MINUS ${type.substring(1)}', color: TactilePalette.lavender);
+  }
+  if (type.startsWith('+')) {
+    return (label: type, caption: 'PLUS ${type.substring(1)}', color: TactilePalette.mint);
+  }
+  return (label: type.toUpperCase(), caption: '', color: TactilePalette.sky);
+}
+
+/// Small coloured chip used for the opponent's modifiers. Same fill as the
+/// player's [TactileModifierFace] for that operation.
+class TactileModChip extends StatelessWidget {
+  const TactileModChip({super.key, required this.type, this.used = false});
+
+  final String type;
+  final bool used;
+
+  static const Color usedFill = Color(0xFFB9B3C6);
+
+  String get label => tactileModifierStyle(type).label;
+
+  Color get fill {
+    if (InversionEquip.matchesMod(type)) return TactilePalette.ink;
+    return used ? usedFill : tactileModifierStyle(type).color;
+  }
+
+  Color get ink => InversionEquip.matchesMod(type) ? tactileModifierStyle(type).color : TactilePalette.ink;
+
+  @override
+  Widget build(BuildContext context) {
+    final long = label.length > 3;
+    return Container(
+      width: 30,
+      height: 24,
+      decoration: BoxDecoration(
+        color: fill,
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(color: TactilePalette.ink, width: 2),
+        boxShadow: const [BoxShadow(color: TactilePalette.ink, offset: Offset(0, 3))],
+      ),
+      child: Center(
+        child: GlyphText(
+          label,
+          style: TextStyle(
+            fontFamily: GameVisuals.fontFamily,
+            color: ink.withValues(alpha: used && !InversionEquip.matchesMod(type) ? 0.5 : 1),
+            fontSize: long ? 9 : 12,
+            height: 1,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A Tactile modifier tile: coloured slab with a big label and a caption.
+class TactileModifierFace extends StatelessWidget {
+  const TactileModifierFace({super.key, required this.type, this.used = false, this.inverted = false});
+
+  final String type;
+  final bool used;
+
+  /// The label's ink fills the tile, and the tile colour fills the label.
+  final bool inverted;
+
+  @override
+  Widget build(BuildContext context) {
+    final st = tactileModifierStyle(type);
+    final showInverted = inverted || InversionEquip.matchesMod(type);
+    return LayoutBuilder(builder: (context, c) {
+      final w = c.maxWidth.isFinite ? c.maxWidth : 50.0;
+      final h = c.maxHeight.isFinite ? c.maxHeight : 70.0;
+      final s = w / 60;
+      final depth = (5 * s).clamp(2.0, 7.0);
+      final labelSize = (st.label.length > 3 ? 17 : 24) * s;
+      return CustomPaint(
+        painter: _SlabPainter(
+          fill: showInverted ? TactilePalette.ink : (used ? const Color(0xFFB9B3C6) : st.color),
+          radius: 12 * s,
+          outline: (3 * s).clamp(1.5, 3.5),
+          depth: depth,
+        ),
+        child: SizedBox(
+          width: w,
+          height: h,
+          child: Padding(
+            padding: EdgeInsets.only(bottom: depth, left: 2 * s, right: 2 * s),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: GlyphText(
+                    st.label,
+                    style: TextStyle(
+                      fontFamily: GameVisuals.fontFamily,
+                      fontSize: labelSize,
+                      height: 1,
+                      color: showInverted ? st.color : TactilePalette.ink,
+                    ),
+                  ),
+                ),
+                if (st.caption.isNotEmpty) SizedBox(height: 3 * s),
+                if (st.caption.isNotEmpty)
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: GlyphText(
+                      st.caption,
+                      style: TextStyle(
+                        fontFamily: GameVisuals.fontFamily,
+                        fontSize: 8.5 * s,
+                        height: 1,
+                        color: (showInverted ? st.color : TactilePalette.ink).withValues(alpha: showInverted ? 1 : 0.75),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    });
+  }
+}
+
+class _SlabPainter extends CustomPainter {
+  _SlabPainter({
+    required this.fill,
+    required this.radius,
+    required this.outline,
+    required this.depth,
+  });
+  final Color fill;
+  final double radius;
+  final double outline;
+  final double depth;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    TactilePalette.paintSlab(canvas, size,
+        fill: fill, radius: radius, outline: outline, depth: depth);
+  }
+
+  @override
+  bool shouldRepaint(_SlabPainter old) =>
+      old.fill != fill || old.radius != radius || old.depth != depth;
+}
+
+/// The +, - and = tiles in the selection row, drawn as pressable slabs with
+/// pixel symbols (Balatro's own + and = shapes, scaled up).
+class TactileSymbolTile extends StatelessWidget {
+  const TactileSymbolTile({super.key, required this.symbol, required this.size, this.press = 0});
+
+  /// '+', '-' or '='.
+  final String symbol;
+  final double size;
+
+  /// 0 = resting on its shadow, 1 = pushed all the way down.
+  final double press;
+
+  static Color colorFor(String symbol) {
+    switch (symbol) {
+      case '+':
+        return TactilePalette.sky;
+      case '-':
+        return TactilePalette.lavender;
+      default:
+        return TactilePalette.coral;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final depth = size * 0.1;
+    return SizedBox(
+      width: size,
+      height: size,
+      child: CustomPaint(
+        painter: _SymbolPainter(symbol: symbol, depth: depth, press: press),
+      ),
+    );
+  }
+}
+
+class _SymbolPainter extends CustomPainter {
+  _SymbolPainter({required this.symbol, required this.depth, required this.press});
+  final String symbol;
+  final double depth;
+  final double press;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    TactilePalette.paintSlab(
+      canvas,
+      size,
+      fill: TactileSymbolTile.colorFor(symbol),
+      radius: size.width * 0.24,
+      outline: (size.width * 0.06).clamp(1.5, 3.5),
+      depth: depth,
+      press: press,
+    );
+    // Pixel symbol on an 8x8 grid centred in the body, cream with ink edge.
+    final bodyH = size.height - depth;
+    final drop = depth * press;
+    final g = size.width * 0.075; // one grid pixel
+    final cx = size.width / 2;
+    final cy = bodyH / 2 + drop;
+    final rects = <Rect>[];
+    switch (symbol) {
+      case '+':
+        rects.add(Rect.fromCenter(center: Offset(cx, cy), width: 6 * g, height: 2 * g));
+        rects.add(Rect.fromCenter(center: Offset(cx, cy), width: 2 * g, height: 6 * g));
+        break;
+      case '-':
+        rects.add(Rect.fromCenter(center: Offset(cx, cy), width: 6 * g, height: 2 * g));
+        break;
+      default:
+        rects.add(Rect.fromCenter(center: Offset(cx, cy - 1.5 * g), width: 6 * g, height: 2 * g));
+        rects.add(Rect.fromCenter(center: Offset(cx, cy + 1.5 * g), width: 6 * g, height: 2 * g));
+    }
+    final edge = Paint()..color = TactilePalette.ink;
+    for (final r in rects) {
+      canvas.drawRect(r.inflate(g * 0.55).shift(Offset(0, g * 0.5)), edge);
+    }
+    for (final r in rects) {
+      canvas.drawRect(r.inflate(g * 0.55), edge);
+    }
+    final fill = Paint()..color = TactilePalette.cream;
+    for (final r in rects) {
+      canvas.drawRect(r, fill);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_SymbolPainter old) =>
+      old.symbol != symbol || old.depth != depth || old.press != press;
+}

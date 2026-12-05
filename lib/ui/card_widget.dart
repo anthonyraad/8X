@@ -1,11 +1,16 @@
 import 'package:flutter/material.dart';
 
+import 'tactile/tactile_cards.dart';
+import 'visual_theme.dart';
+
 class CardWidget extends StatelessWidget {
   final String value; // e.g., '2', '10', 'j', 'q', 'k', 'a'
   final bool isJoker; // true if this is a joker card
   final bool isCardBack; // true if this is the card back
   final bool isPrize; // true if this is a prize card
   final String? cardBackAsset; // optional per-instance card back asset
+  final bool wearEquip; // this device's equipped inversion
+  final String? equippedId; // another player's equipped card, applied as-is
 
   // Default asset used for card backs; can be changed at runtime.
   static String defaultCardBackAsset = 'assets/images/cardback.png';
@@ -17,10 +22,22 @@ class CardWidget extends StatelessWidget {
     this.isCardBack = false,
     this.isPrize = false,
     this.cardBackAsset,
+    this.wearEquip = false,
+    this.equippedId,
   });
 
   @override
   Widget build(BuildContext context) {
+    if (GameVisuals.isTactile && !isPrize) {
+      return SizedBox(
+        width: 100,
+        height: 150,
+        child: isCardBack
+            ? TactileCardBack(asset: cardBackAsset ?? CardWidget.defaultCardBackAsset)
+            : TactileCardFace(value: value, isJoker: isJoker, wearEquip: wearEquip, equippedId: equippedId),
+      );
+    }
+
     String assetName;
 
     if (isCardBack) {

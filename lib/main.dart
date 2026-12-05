@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'ui/game_screen.dart';
+import 'ui/visual_theme.dart';
+import 'ui/tactile/tactile_palette.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/services.dart';
@@ -48,6 +50,25 @@ class MyApp extends StatelessWidget {
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple),
         useMaterial3: true,
+        fontFamily: GameVisuals.appFontFamily,
+        // Tactile: cream ink-bordered tooltips instead of Material's dark grey.
+        tooltipTheme: GameVisuals.isTactile
+            ? TooltipThemeData(
+                decoration: BoxDecoration(
+                  color: TactilePalette.cream,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: TactilePalette.ink, width: 2.5),
+                  boxShadow: const [BoxShadow(color: TactilePalette.ink, offset: Offset(0, 3))],
+                ),
+                textStyle: const TextStyle(
+                  fontFamily: GameVisuals.fontFamily,
+                  fontSize: 13,
+                  color: TactilePalette.ink,
+                  decoration: TextDecoration.none,
+                ),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              )
+            : null,
       ),
       home: const GameScreen(),
       debugShowCheckedModeBanner: false,

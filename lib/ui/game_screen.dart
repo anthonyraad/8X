@@ -2,11 +2,23 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'dart:math';
 import 'dart:async';
+import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'card_widget.dart';
+import 'visual_theme.dart';
+import 'tactile/tactile_cards.dart';
+import 'tactile/tactile_motion.dart';
+import 'tactile/tactile_palette.dart';
+import 'tactile/tactile_sky.dart';
+import 'tactile/tactile_widgets.dart';
+import 'trials.dart';
 import 'package:audioplayers/audioplayers.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_database/firebase_database.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../firebase_options.dart';
+import '../multiplayer/quick_match.dart';
 import '../tutorial/tutorial_data.dart';
 
 class GameScreen extends StatefulWidget {
@@ -38,11 +50,30 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   String cardbackChoice = 'Diamond'; // UI choice for dropdown (Diamond|Opal)
 
 // Firebase multiplayer variables
-  String gameMode = 'ai'; // 'ai', 'human', or 'tutorial'
+  String gameMode = 'ai'; // 'ai', 'human', 'arcade', 'trials', or 'tutorial'
+  TrialSpec? _trial;
+  int trialsStreak = 0;
+  int trialWins = 0;
+  int trialBestStreak = 0;
+  bool showUnlocks = false;
+  String unlocksTab = 'cardbacks';
+  Set<String> unlockedInversions = {};
+  String? equippedCard;
+  String? equippedMod;
+  bool _trialsBriefing = false;
+  bool _trialScoredWithMod = false;
+  bool _trialFinalPlayOk = false;
+  bool _trialModUsedThisTurn = false;
+  int _trialModRemaining = 0;
+  bool _trialEquipPending = false;
+  /// Latched when [loadTrial] runs: this run started a previously completed trial.
+  bool _trialWasCompleted = false;
+  bool get _againstAi => gameMode == 'ai' || gameMode == 'trials';
   bool showRoomSelection = false;
   bool showCreateRoom = false;
   bool showJoinRoom = false;
   bool isSearchingForGame = false; // Quick match state
+  int _quickMatchEpoch = 0; // Bumps on each search or cancel so a stale attempt cannot start a match
   String? roomCode;
   String? playerId;
   String? opponentId;
@@ -56,15 +87,14 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   final TextEditingController roomCodeController = TextEditingController();
   int? lastKnownOpponentHandSize;
   int? lastKnownOpponentDrawPileSize;
-  List<String> backgrounds = [
-    'assets/images/playmat1.png',
-    'assets/images/playmat2.png',
-    'assets/images/playmat3.png',
-    'assets/images/playmat4.png',
-    'assets/images/playmat5.png',
-    'assets/images/playmat6.png',
-  ];
-  int currentBackgroundIndex = 0;
+  List<String> backgrounds = List<String>.of(GameVisuals.playmats);
+  int currentBackgroundIndex = GameVisuals.debugInitialPlaymatIndex ?? 0;
+  Set<String> enabledPlaymats = {};
+  Set<String> unlockedPlaymats = {};
+  bool _playmatProgressReady = false;
+  int perfectSharpStreak = 0;
+  int multiplayerWins = 0;
+  Set<String> completedTrials = {};
   bool isTransitioning = false;
 
   int aiDifficulty = 1; // 1 = Easy, 2 = Medium, 3 = Hard
@@ -76,11 +106,40 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   bool unlockedOnyx = false;
   bool unlockedAmber = false;
   bool unlockedAmethyst = false;
+  bool unlockedSapphire = false;
+  bool unlockedEmerald = false;
+  bool unlockedRuby = false;
+  bool unlockedAmetrine = false;
+
+  bool cardbackUnlocked(String name) {
+    switch (name) {
+      case 'Onyx':
+        return unlockedOnyx;
+      case 'Amber':
+        return unlockedAmber;
+      case 'Amethyst':
+        return unlockedAmethyst;
+      case 'Opal':
+        return unlockedOpal;
+      case 'Sapphire':
+        return unlockedSapphire;
+      case 'Emerald':
+        return unlockedEmerald;
+      case 'Ruby':
+        return unlockedRuby;
+      case 'Ametrine':
+        return unlockedAmetrine;
+      default:
+        return true;
+    }
+  }
 
   // Map of playerId -> cardback asset (for multiplayer to show opponent's selection)
   Map<String, String> playerCardbackAssets = {};
   // Map of playerId -> display name (for multiplayer to show opponent's name)
   Map<String, String> playerNames = {};
+  // Map of playerId -> equipped card inversion (for example 'card:q').
+  Map<String, String> playerEquippedCards = {};
   String aiOpponentCardbackAsset = CardWidget.defaultCardBackAsset;
 
 
@@ -95,6 +154,8 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   bool _waitingForRematch = false;
   bool _aceDialogOpen = false;
   bool _isOpponentTurnRunning = false;
+  /// Bumped whenever a match is dealt so delayed AI turns from the prior game no-op.
+  int _opponentTurnEpoch = 0;
   bool showSettings = false;
   bool volumeEnabled = true;
   bool _hasEverConnected = false; // True once game has started with 2 players
@@ -114,6 +175,7 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   String? arcadePlayerNickname; // Saved nickname for leaderboard
   bool _showNicknameDialogForHighScore = false; // Delay game over until nickname submitted
   bool showLeaderboard = false;
+  List<Map<String, dynamic>>? _leaderboardEntries;
   int arcadeHighestStreak = 0; // Highest streak in current run
   int arcadeValidPlaysCount = 0; // Total valid plays made in current run
   int arcadeSurvivalTime = 0; // Seconds survived
@@ -147,6 +209,7 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   List<String> selectedOps = [];
   int playerMaxHandSize = 2;
   Timer? turnTimer;
+  Timer? _openingDealGate;
   int timerSeconds = 8;
   int currentHandSize = 2;
   Map<String, int> playedCardCounts = {}; // Track all cards played
@@ -155,6 +218,7 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
       {}; // Track player's card usage patterns
   int totalCardsPlayed = 0;
   List<int?> fieldAceValueHistory = []; // Track ace values as cards are played
+  List<bool> fieldPlayedByPlayer = []; // Parallel to [field]; opponent cards stay regular
 
   String? winner; // 'player', 'opponent', or null
 
@@ -232,6 +296,7 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   final GlobalKey _playerHandKey = GlobalKey();
   final GlobalKey _playerPrizeCardsKey = GlobalKey();
   final GlobalKey _operatorKey = GlobalKey();
+  final GlobalKey<TactileHomeHeroState> _tactileHomeHeroKey = GlobalKey<TactileHomeHeroState>();
   final List<GlobalKey> _playerCardKeys = [];
   int? _swipingCardIndex;
   int? _swipingModifierIndex;
@@ -367,6 +432,180 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
 
   Color activityLogColor = const Color.fromARGB(245, 255, 255, 255);
 
+Future<void> _loadUnlockedInversions() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getStringList('unlockedInversions') ?? const <String>[];
+    final owned = saved.toSet();
+    final legacy = prefs.getString('equippedInversion');
+    var card = prefs.getString('equippedCard') ?? (legacy != null && legacy.startsWith('card:') ? legacy : null);
+    var mod = prefs.getString('equippedMod') ?? (legacy != null && legacy.startsWith('mod:') ? legacy : null);
+    if (!owned.contains(card)) card = null;
+    if (!owned.contains(mod)) mod = null;
+    if (!mounted) return;
+    setState(() {
+      unlockedInversions = owned;
+      equippedCard = card;
+      equippedMod = mod;
+      _syncInversionEquip();
+    });
+    _publishEquippedCard();
+    _unlockPlaymatsIfNeeded();
+  } catch (_) {}
+}
+
+Future<void> _saveUnlockedInversions() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('unlockedInversions', unlockedInversions.toList());
+  } catch (_) {}
+}
+
+void _syncInversionEquip() {
+  InversionEquip.card = equippedCard;
+  InversionEquip.mod = equippedMod;
+}
+
+void _toggleEquipped(String id) {
+  if (!unlockedInversions.contains(id)) return;
+  setState(() {
+    if (id.startsWith('card:')) {
+      equippedCard = equippedCard == id ? null : id;
+    } else if (id.startsWith('mod:')) {
+      equippedMod = equippedMod == id ? null : id;
+    }
+    _syncInversionEquip();
+  });
+  _saveEquippedInversion();
+  if (id.startsWith('card:')) _publishEquippedCard();
+}
+
+Future<void> _saveEquippedInversion() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('equippedInversion');
+    final card = equippedCard;
+    final mod = equippedMod;
+    if (card == null) {
+      await prefs.remove('equippedCard');
+    } else {
+      await prefs.setString('equippedCard', card);
+    }
+    if (mod == null) {
+      await prefs.remove('equippedMod');
+    } else {
+      await prefs.setString('equippedMod', mod);
+    }
+  } catch (_) {}
+}
+
+String? get _publishedEquippedCard {
+  final id = equippedCard;
+  if (id == null || !id.startsWith('card:')) return null;
+  return id;
+}
+
+void _stampEquippedCard(Map<String, dynamic> pub) {
+  pub['equippedCard'] = _publishedEquippedCard;
+}
+
+List<String> get _publishedEnabledPlaymats {
+  final list = enabledPlaymats
+      .where((asset) => unlockedPlaymats.contains(asset) && GameVisuals.playmatRecolors.contains(asset))
+      .toList();
+  list.sort();
+  return list;
+}
+
+void _stampEnabledPlaymats(Map<String, dynamic> pub) {
+  final list = _publishedEnabledPlaymats;
+  // An empty list is dropped by the database, so clear the key instead.
+  pub['enabledPlaymats'] = list.isEmpty ? null : list;
+}
+
+Future<void> _publishEnabledPlaymats() async {
+  if (gameMode != 'human' || roomCode == null || playerId == null) return;
+  try {
+    final ref = FirebaseDatabase.instance.ref('rooms/$roomCode/playerSettings/$playerId');
+    final pub = <String, dynamic>{};
+    _stampEnabledPlaymats(pub);
+    await ref.update(pub);
+  } catch (_) {}
+}
+
+void _applySharedPlaymat(String? asset) {
+  if (asset == null || asset.isEmpty) return;
+  final current = (currentBackgroundIndex >= 0 && currentBackgroundIndex < backgrounds.length)
+      ? backgrounds[currentBackgroundIndex]
+      : null;
+  if (current == asset) return;
+  final shown = playmatShowing(asset);
+  if (shown.backgrounds[shown.index] != asset && !GameVisuals.playmats.contains(asset)) return;
+  backgrounds = shown.backgrounds;
+  currentBackgroundIndex = shown.index;
+}
+
+Set<String> _recolorsFromSettings(dynamic settings) {
+  if (settings is! Map) return {};
+  final raw = settings['enabledPlaymats'];
+  final values = raw is List ? raw : (raw is Map ? raw.values : const []);
+  return {
+    for (final item in values)
+      if (item is String && GameVisuals.playmatRecolors.contains(item)) item,
+  };
+}
+
+/// Originals plus every recolor either seated player has turned on. A missing
+/// list means that player has none on. Someone who already left the room is
+/// not included.
+Future<Set<String>> _sharedMatchRecolors(DatabaseReference roomRef) async {
+  final mine = _publishedEnabledPlaymats.toSet();
+  final opponent = opponentId;
+  if (opponent == null) return mine;
+  final theirs = <String>{};
+  for (var attempt = 0; attempt < 4; attempt++) {
+    theirs.clear();
+    var published = false;
+    try {
+      final snap = await roomRef.child('playerSettings').child(opponent).get();
+      if (snap.exists && snap.value is Map) {
+        published = true;
+        theirs.addAll(_recolorsFromSettings(snap.value));
+      }
+    } catch (_) {}
+    if (published || attempt == 3) break;
+    await Future.delayed(const Duration(milliseconds: 120));
+  }
+  return {...mine, ...theirs};
+}
+
+Future<void> _publishEquippedCard() async {
+  if (gameMode != 'human' || roomCode == null || playerId == null) return;
+  try {
+    final ref = FirebaseDatabase.instance.ref('rooms/$roomCode/playerSettings/$playerId');
+    await ref.update({'equippedCard': _publishedEquippedCard});
+  } catch (_) {}
+}
+
+String? _remoteEquippedCard(int index) {
+  if (_playerPlayedFieldCard(index) || opponentId == null) return null;
+  final id = playerEquippedCards[opponentId];
+  if (id == null || !id.startsWith('card:')) return null;
+  return id;
+}
+
+void _rememberTrialUnlock() {
+  final spec = _trial;
+  if (spec == null) return;
+  final completion = trialCompletionId(spec);
+  if (completion != null) completedTrials.add(completion);
+  final id = inversionIdForCompletedTrial(spec);
+  if (id != null && !unlockedInversions.contains(id)) {
+    unlockedInversions.add(id);
+    _saveUnlockedInversions();
+  }
+}
+
 Future<void> _loadHighScore() async {
   try {
     final prefs = await SharedPreferences.getInstance();
@@ -394,6 +633,7 @@ Future<void> _loadTotalWins() async {
     setState(() {
       totalWins = prefs.getInt('totalWinsSharp') ?? 0;
     });
+    _unlockPlaymatsIfNeeded();
   } catch (e) {
     totalWins = 0;
   }
@@ -408,6 +648,35 @@ Future<void> _saveTotalWins(int wins) async {
   }
 }
 
+Future<void> _loadTrialStats() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    setState(() {
+      trialWins = prefs.getInt('trialWins') ?? 0;
+      trialBestStreak = prefs.getInt('trialBestStreak') ?? 0;
+    });
+  } catch (e) {
+    trialWins = 0;
+    trialBestStreak = 0;
+  }
+}
+
+Future<void> _saveTrialWins(int wins) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('trialWins', wins);
+  } catch (e) {
+  }
+}
+
+Future<void> _saveTrialBestStreak(int streak) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('trialBestStreak', streak);
+  } catch (e) {
+  }
+}
+
 // Load saved cardback choice from persistent storage
 Future<void> _loadCardbackChoice() async {
   try {
@@ -417,43 +686,10 @@ Future<void> _loadCardbackChoice() async {
     final savedAsset = prefs.getString('selectedCardbackAsset');
     setState(() {
       cardbackChoice = choice;
-      if (savedAsset != null && savedAsset.isNotEmpty) {
-        CardWidget.defaultCardBackAsset = savedAsset;
-        // Derive selectedCardback token from asset filename
-        if (savedAsset.contains('cardback5')) {
-          selectedCardback = 'cardback5';
-          cardbackChoice = 'Opal';
-        } else if (savedAsset.contains('cardback4')) {
-          selectedCardback = 'cardback4';
-          cardbackChoice = 'Amethyst';
-        } else if (savedAsset.contains('cardback3')) {
-          selectedCardback = 'cardback3';
-          cardbackChoice = 'Amber';
-        } else if (savedAsset.contains('cardback2')) {
-          selectedCardback = 'cardback2';
-          cardbackChoice = 'Onyx';
-        } else {
-          selectedCardback = 'cardback';
-          cardbackChoice = 'Diamond';
-        }
-      } else {
-        if (choice == 'Opal') {
-          selectedCardback = 'cardback5';
-          CardWidget.defaultCardBackAsset = 'assets/images/cardback5.png';
-        } else if (choice == 'Amethyst') {
-          selectedCardback = 'cardback4';
-          CardWidget.defaultCardBackAsset = 'assets/images/cardback4.png';
-        } else if (choice == 'Amber') {
-          selectedCardback = 'cardback3';
-          CardWidget.defaultCardBackAsset = 'assets/images/cardback3.png';
-        } else if (choice == 'Onyx') {
-          selectedCardback = 'cardback2';
-          CardWidget.defaultCardBackAsset = 'assets/images/cardback2.png';
-        } else {
-          selectedCardback = 'cardback';
-          CardWidget.defaultCardBackAsset = 'assets/images/cardback.png';
-        }
-      }
+      final option = (savedAsset != null && savedAsset.isNotEmpty) ? cardbackForAsset(savedAsset) : cardbackForName(choice);
+      cardbackChoice = option.name;
+      selectedCardback = option.asset;
+      CardWidget.defaultCardBackAsset = option.asset;
     });
   } catch (e) {
     // default stays as Diamond
@@ -463,14 +699,128 @@ Future<void> _loadCardbackChoice() async {
 
 // Ensure loaded cardback is allowed; fallback to Diamond if locked
 void _ensureCardbackUnlocked() async {
-  if ((cardbackChoice == 'Opal' && !unlockedOpal) || (cardbackChoice == 'Amethyst' && !unlockedAmethyst) || (cardbackChoice == 'Amber' && !unlockedAmber) || (cardbackChoice == 'Onyx' && !unlockedOnyx)) {
+  if (!cardbackUnlocked(cardbackChoice)) {
     setState(() {
       cardbackChoice = 'Diamond';
-      selectedCardback = 'cardback';
-      CardWidget.defaultCardBackAsset = 'assets/images/cardback.png';
+      selectedCardback = kCardbackOptions.first.asset;
+      CardWidget.defaultCardBackAsset = kCardbackOptions.first.asset;
     });
     await _saveCardbackChoice();
   }
+}
+
+void _advancePlaymat() {
+  final next = advancePlaymat(
+    backgrounds: backgrounds,
+    currentIndex: currentBackgroundIndex,
+    enabledRecolors: enabledPlaymats.where(unlockedPlaymats.contains).toSet(),
+    random: Random(),
+  );
+  backgrounds = next.backgrounds;
+  currentBackgroundIndex = next.index;
+}
+
+void _togglePlaymat(String asset) {
+  if (!unlockedPlaymats.contains(asset)) return;
+  setState(() {
+    if (!enabledPlaymats.add(asset)) enabledPlaymats.remove(asset);
+  });
+  _savePlaymatProgress();
+  _publishEnabledPlaymats();
+}
+
+Future<void> _loadEnabledPlaymats() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getStringList('enabledPlaymats') ?? const <String>[];
+    final earned = prefs.getStringList('unlockedPlaymats') ?? const <String>[];
+    if (!mounted) return;
+    setState(() {
+      enabledPlaymats = saved.where(GameVisuals.playmatRecolors.contains).toSet();
+      unlockedPlaymats.addAll(earned.where(GameVisuals.playmatRecolors.contains));
+      perfectSharpStreak = prefs.getInt('perfectSharpStreak') ?? perfectSharpStreak;
+      multiplayerWins = prefs.getInt('multiplayerWins') ?? multiplayerWins;
+      completedTrials.addAll(prefs.getStringList('completedTrials') ?? const <String>[]);
+    });
+  } catch (_) {
+  } finally {
+    _playmatProgressReady = true;
+    if (mounted) _unlockPlaymatsIfNeeded();
+  }
+}
+
+Future<void> _savePlaymatProgress() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('enabledPlaymats', enabledPlaymats.toList());
+    await prefs.setStringList('unlockedPlaymats', unlockedPlaymats.toList());
+    await prefs.setInt('perfectSharpStreak', perfectSharpStreak);
+    await prefs.setInt('multiplayerWins', multiplayerWins);
+    await prefs.setStringList('completedTrials', completedTrials.toList());
+  } catch (_) {}
+}
+
+static const List<(String message, String emphasis)> _playmatLockCopy = [
+  ('Win 3 consecutive perfect Sharp games to unlock.', '3 consecutive perfect Sharp games'),
+  ('Win 50 Sharp games to unlock.', '50 Sharp games'),
+  ('Win 50 multiplayer games to unlock.', '50 multiplayer games'),
+  ('Complete every trial to unlock.', 'every trial'),
+  ('Reach an Arcade score of 5000 to unlock.', '5000'),
+  ('Get every unlock.', 'every unlock'),
+];
+
+bool get _ownsEveryOtherUnlock {
+  if (!unlockedOnyx ||
+      !unlockedAmber ||
+      !unlockedAmethyst ||
+      !unlockedOpal ||
+      !unlockedEmerald ||
+      !unlockedSapphire ||
+      !unlockedRuby ||
+      !unlockedAmetrine) {
+    return false;
+  }
+  for (final rank in TrialSpec.uniqueCardRanks) {
+    if (!unlockedInversions.contains('card:$rank')) return false;
+  }
+  for (final modifier in TrialSpec.modifiers) {
+    if (!unlockedInversions.contains('mod:$modifier')) return false;
+  }
+  for (var i = 0; i < 5; i++) {
+    if (!unlockedPlaymats.contains(GameVisuals.playmatRecolors[i])) return false;
+  }
+  return true;
+}
+
+void _unlockPlaymatsIfNeeded() {
+  // Other saves load in parallel. Wait until the earned mats are in memory
+  // so a met condition does not toast an unlock the player already has.
+  if (!_playmatProgressReady) return;
+  final earned = <int>[];
+  void earn(int index) {
+    if (unlockedPlaymats.add(GameVisuals.playmatRecolors[index])) earned.add(index);
+  }
+
+  // A perfect Sharp win leaves the opponent on all 3 prizes.
+  if (perfectSharpStreak >= 3) earn(0);
+  if (totalWins >= 50) earn(1);
+  if (multiplayerWins >= 50) earn(2);
+  if (completedTrials.containsAll(kTrialCompletionIds)) earn(3);
+  if (arcadeHighScore >= 5000 || arcadeScore >= 5000) earn(4);
+  if (_ownsEveryOtherUnlock) earn(5);
+  if (earned.isEmpty) return;
+  _savePlaymatProgress();
+  if (!mounted) return;
+  setState(() {});
+  _showUnlockToast('Unlocked playmat ${earned.last + 1}!');
+}
+
+void _showPlaymatLocked(int index) {
+  if (!mounted) return;
+  final copy = _playmatLockCopy[index];
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(gameSnackBar(copy.$1, emphasis: copy.$2));
 }
 
 // Load unlocked cardbacks flags
@@ -482,12 +832,21 @@ Future<void> _loadUnlockedCardbacks() async {
       unlockedOnyx = prefs.getBool('unlockedOnyx') ?? false;
       unlockedAmber = prefs.getBool('unlockedAmber') ?? false;
       unlockedAmethyst = prefs.getBool('unlockedAmethyst') ?? false;
+      unlockedSapphire = prefs.getBool('unlockedSapphire') ?? false;
+      unlockedEmerald = prefs.getBool('unlockedEmerald') ?? false;
+      unlockedRuby = prefs.getBool('unlockedRuby') ?? false;
+      unlockedAmetrine = prefs.getBool('unlockedAmetrine') ?? false;
     });
+    _unlockPlaymatsIfNeeded();
   } catch (e) {
     unlockedOpal = false;
     unlockedOnyx = false;
     unlockedAmber = false;
     unlockedAmethyst = false;
+    unlockedSapphire = false;
+    unlockedEmerald = false;
+    unlockedRuby = false;
+    unlockedAmetrine = false;
   }
 }
 
@@ -499,6 +858,10 @@ Future<void> _saveUnlockedCardbacks() async {
     await prefs.setBool('unlockedOnyx', unlockedOnyx);
     await prefs.setBool('unlockedAmber', unlockedAmber);
     await prefs.setBool('unlockedAmethyst', unlockedAmethyst);
+    await prefs.setBool('unlockedSapphire', unlockedSapphire);
+    await prefs.setBool('unlockedEmerald', unlockedEmerald);
+    await prefs.setBool('unlockedRuby', unlockedRuby);
+    await prefs.setBool('unlockedAmetrine', unlockedAmetrine);
   } catch (e) {}
 }
 
@@ -536,53 +899,83 @@ void _unlockCardbacksIfNeeded() {
     if (mounted) {
       // Show only the highest-priority newly unlocked cardback's snackbar.
       // Priority: Opal (10) > Amethyst (7) > Amber (5) > Onyx (3)
+      String? name;
       if (!wasOpal && unlockedOpal) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Unlocked Opal cardback!', style: const TextStyle(fontFamily: 'Balatro')),
-            behavior: SnackBarBehavior.floating,
-            backgroundColor: Colors.black87,
-            margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-            elevation: 6,
-            duration: const Duration(seconds: 2),
-          ),
-        );
+        name = 'Opal';
       } else if (!wasAmethyst && unlockedAmethyst) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Unlocked Amethyst cardback!', style: const TextStyle(fontFamily: 'Balatro')),
-            behavior: SnackBarBehavior.floating,
-            backgroundColor: Colors.black87,
-            margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-            elevation: 6,
-            duration: const Duration(seconds: 2),
-          ),
-        );
+        name = 'Amethyst';
       } else if (!wasAmber && unlockedAmber) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Unlocked Amber cardback!', style: const TextStyle(fontFamily: 'Balatro')),
-            behavior: SnackBarBehavior.floating,
-            backgroundColor: Colors.black87,
-            margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-            elevation: 6,
-            duration: const Duration(seconds: 2),
-          ),
-        );
+        name = 'Amber';
       } else if (!wasOnyx && unlockedOnyx) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Unlocked Onyx cardback!', style: const TextStyle(fontFamily: 'Balatro')),
-            behavior: SnackBarBehavior.floating,
-            backgroundColor: Colors.black87,
-            margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-            elevation: 6,
-            duration: const Duration(seconds: 2),
-          ),
-        );
+        name = 'Onyx';
       }
+      if (name != null) _showUnlockToast('Unlocked $name cardback!');
     }
   }
+  _unlockPlaymatsIfNeeded();
+}
+
+/// Unlocks the Trials cardbacks once the live Trials streak reaches them.
+/// The streak itself is not saved. The unlock flags are.
+void _unlockTrialCardbacks() {
+  final wasAmetrine = unlockedAmetrine;
+  final wasRuby = unlockedRuby;
+  final wasEmerald = unlockedEmerald;
+  final wasSapphire = unlockedSapphire;
+
+  var changed = false;
+  setState(() {
+    if (!unlockedAmetrine && trialsStreak >= 8) {
+      unlockedAmetrine = true;
+      changed = true;
+    }
+    if (!unlockedRuby && trialsStreak >= 6) {
+      unlockedRuby = true;
+      changed = true;
+    }
+    if (!unlockedSapphire && trialsStreak >= 4) {
+      unlockedSapphire = true;
+      changed = true;
+    }
+    if (!unlockedEmerald && trialsStreak >= 2) {
+      unlockedEmerald = true;
+      changed = true;
+    }
+  });
+
+  if (!changed) return;
+  _saveUnlockedCardbacks();
+  if (!mounted) return;
+  String? name;
+  if (!wasAmetrine && unlockedAmetrine) {
+    name = 'Ametrine';
+  } else if (!wasRuby && unlockedRuby) {
+    name = 'Ruby';
+  } else if (!wasSapphire && unlockedSapphire) {
+    name = 'Sapphire';
+  } else if (!wasEmerald && unlockedEmerald) {
+    name = 'Emerald';
+  }
+  if (name != null) _showUnlockToast('Unlocked $name cardback!');
+  _unlockPlaymatsIfNeeded();
+}
+
+void _showUnlockToast(String message) {
+  if (!mounted) return;
+  ScaffoldMessenger.of(context).showSnackBar(
+    gameSnackBar(
+      message,
+      leading: GameVisuals.isTactile
+          ? const SizedBox(
+              height: 26,
+              child: AspectRatio(
+                aspectRatio: kTactileGemWidgetAspect,
+                child: TactilePixelGem(),
+              ),
+            )
+          : null,
+    ),
+  );
 }
 
 // Save cardback choice to persistent storage
@@ -601,6 +994,8 @@ Future<void> _saveCardbackChoice() async {
           'cardbackAsset': CardWidget.defaultCardBackAsset,
           'choice': cardbackChoice,
         };
+        _stampEquippedCard(updates);
+        _stampEnabledPlaymats(updates);
         final nick = arcadePlayerNickname?.trim() ?? '';
         if (nick.isNotEmpty) {
           updates['playerName'] = nick.substring(0, nick.length.clamp(0, 6));
@@ -616,7 +1011,7 @@ Future<void> _saveCardbackChoice() async {
     try {
       if (mounted) {
         setState(() {
-          if (gameMode == 'ai' && aiDifficulty == 3) {
+          if (_againstAi && aiDifficulty == 3) {
             // For Sharp AI, match the player's cardback until 2 consecutive wins.
             if (winStreak < 2) {
               aiOpponentCardbackAsset = CardWidget.defaultCardBackAsset;
@@ -708,11 +1103,207 @@ void _checkAndUpdateHighScore() {
 
   }
 
+  static const Duration _quickMatchNetTimeout = Duration(seconds: 8);
+  int _serverTimeOffsetMs = 0;
+
+  int _qpNowMs() => QuickMatchRules.nowMs(_serverTimeOffsetMs);
+
+  /// Bring Firebase online and sync RTDB server time (Irodoku Hyperchroma pattern).
+  Future<bool> _ensureQuickMatchReady() async {
+    try {
+      if (Firebase.apps.isEmpty) {
+        await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform)
+            .timeout(_quickMatchNetTimeout);
+      }
+      FirebaseDatabase.instance.goOnline();
+      try {
+        final offsetSnap = await FirebaseDatabase.instance
+            .ref('.info/serverTimeOffset')
+            .get()
+            .timeout(const Duration(seconds: 5));
+        _serverTimeOffsetMs = (offsetSnap.value as num?)?.toInt() ?? 0;
+        print('QP: SERVER_OFFSET_MS=$_serverTimeOffsetMs');
+      } catch (e) {
+        print('QP: SERVER_OFFSET_FAIL error=$e');
+      }
+      if (FirebaseAuth.instance.currentUser == null) {
+        try {
+          await FirebaseAuth.instance.signInAnonymously().timeout(const Duration(seconds: 5));
+        } catch (e) {
+          // RTDB rules allow unauthenticated play; auth is best-effort.
+          print('QP: AUTH_OPTIONAL_FAIL error=$e');
+        }
+      }
+      return true;
+    } catch (e) {
+      print('QP: ENSURE_READY_FAIL error=$e');
+      return false;
+    }
+  }
+
+  /// Newest waiting quick-match room with exactly one other player.
+  /// Each candidate is re-read so a stale list snapshot cannot seat us in a full room.
+  /// Scan shape matches Irodoku: filter quick-match lobbies, sort by createdAt locally.
+  Future<String?> _findOpenQuickMatchRoom({bool oldest = false}) async {
+    final roomsRef = FirebaseDatabase.instance.ref('rooms');
+    final rooms = <dynamic, dynamic>{};
+    Future<void> absorb(DataSnapshot snapshot) async {
+      if (!snapshot.exists || snapshot.value is! Map) return;
+      rooms.addAll(Map<dynamic, dynamic>.from(snapshot.value as Map));
+    }
+    var queried = false;
+    // Prefer the isQuickMatch index (Irodoku filters by app tag the same way).
+    try {
+      await absorb(await roomsRef
+          .orderByChild('isQuickMatch')
+          .equalTo(true)
+          .limitToLast(QuickMatchRules.scanLimit)
+          .get()
+          .timeout(_quickMatchNetTimeout));
+      queried = true;
+      print('QP: QUERY_USED isQuickMatch limitToLast(${QuickMatchRules.scanLimit})');
+    } on TimeoutException {
+      rethrow;
+    } catch (e) {
+      print('QP: QUERY_isQuickMatch_FAILED error=$e');
+    }
+    try {
+      await absorb(await roomsRef
+          .orderByChild('createdAt')
+          .limitToLast(QuickMatchRules.scanLimit)
+          .get()
+          .timeout(_quickMatchNetTimeout));
+      queried = true;
+      print('QP: QUERY_USED createdAt limitToLast(${QuickMatchRules.scanLimit})');
+    } on TimeoutException {
+      rethrow;
+    } catch (e) {
+      print('QP: QUERY_createdAt_FAILED error=$e');
+    }
+    if (!queried) {
+      try {
+        await absorb(await roomsRef
+            .limitToLast(QuickMatchRules.scanLimit)
+            .get()
+            .timeout(_quickMatchNetTimeout));
+        print('QP: QUERY_USED limitToLast(${QuickMatchRules.scanLimit})');
+      } on TimeoutException {
+        rethrow;
+      } catch (e) {
+        print('QP: QUERY_FAILED error=$e');
+        return null;
+      }
+    }
+    if (rooms.isEmpty) {
+      print('QP: QUERY_EMPTY');
+      return null;
+    }
+    final entries = rooms.entries.toList()
+      ..sort((a, b) => QuickMatchRules.createdAtOf(b.value)
+          .compareTo(QuickMatchRules.createdAtOf(a.value)));
+    final ordered = oldest ? entries.reversed : entries;
+    print('QP: QUERY_DONE roomCount=${entries.length} oldest=$oldest');
+    for (final entry in ordered) {
+      final code = entry.key.toString();
+      if (code == roomCode) continue;
+      if (await _isJoinableQuickRoom(code)) {
+        print('QP: JOINABLE room=$code');
+        return code;
+      }
+    }
+    print('QP: NO_JOINABLE checked=${entries.length}');
+    return null;
+  }
+
+  Future<bool> _isJoinableQuickRoom(String code) async {
+    final snap = await FirebaseDatabase.instance
+        .ref('rooms/$code')
+        .get()
+        .timeout(_quickMatchNetTimeout);
+    if (!snap.exists || snap.value is! Map) return false;
+    final room = Map<dynamic, dynamic>.from(snap.value as Map);
+    if (room['isQuickMatch'] != true) return false;
+    if (room['gameState']?.toString() != 'waiting') return false;
+    final players = room['players'] is Map
+        ? Map<dynamic, dynamic>.from(room['players'] as Map)
+        : <dynamic, dynamic>{};
+    if (players.length != 1) return false;
+    if (playerId != null && players.containsKey(playerId)) return false;
+    // Age is measured with the RTDB server offset so device clocks cannot
+    // hide a live lobby from each other (the bug that broke phone↔emulator).
+    if (!QuickMatchRules.isFreshLobby(
+      room['createdAt'] is num ? room['createdAt'] as num : null,
+      _qpNowMs(),
+    )) {
+      return false;
+    }
+    return true;
+  }
+
+  /// The newer lobby leaves and sits in the older one, so two simultaneous
+  /// searches end up in a single room instead of waiting on each other.
+  Future<void> _yieldLobbyIfEarlierExists(int epoch, String mine, int myCreatedAt) async {
+    for (var i = 0; i < 8; i++) {
+      await Future.delayed(const Duration(milliseconds: 700));
+      if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame || !isHost || roomCode != mine) {
+        return;
+      }
+      final minePlayers = await FirebaseDatabase.instance.ref('rooms/$mine/players').get();
+      if (!mounted || epoch != _quickMatchEpoch || roomCode != mine || !isHost) return;
+      if (minePlayers.value is Map && (minePlayers.value as Map).length >= 2) return;
+
+      final open = await _findOpenQuickMatchRoom(oldest: true);
+      if (open == null || open == mine) continue;
+      final theirAtSnap = await FirebaseDatabase.instance.ref('rooms/$open/createdAt').get();
+      final theirAt = theirAtSnap.value is num ? (theirAtSnap.value as num).toInt() : myCreatedAt;
+      final older = theirAt < myCreatedAt || (theirAt == myCreatedAt && open.compareTo(mine) < 0);
+      if (!older) continue;
+      if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame || roomCode != mine) return;
+
+      print('QP: YIELD mine=$mine -> $open');
+      _isIntentionallyLeaving = true;
+      gameSubscription?.cancel();
+      gameSubscription = null;
+      try {
+        final ref = FirebaseDatabase.instance.ref('rooms/$mine');
+        await ref.onDisconnect().cancel();
+        await ref.remove();
+      } catch (e) {
+        print('QP: YIELD_REMOVE_FAIL room=$mine error=$e');
+      }
+      _isIntentionallyLeaving = false;
+      roomCode = null;
+      isHost = false;
+      if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame) return;
+      if (await _joinQuickMatchRoom(open, epoch)) return;
+      if (mounted && epoch == _quickMatchEpoch && isSearchingForGame) {
+        await _createQuickMatchRoom(epoch);
+      }
+      return;
+    }
+  }
+
+  Future<void> _publishQuickMatchPresence(String code) async {
+    final ref = FirebaseDatabase.instance.ref('rooms/$code/playerSettings/$playerId');
+    final pub = <String, dynamic>{
+      'cardbackAsset': CardWidget.defaultCardBackAsset,
+      'choice': cardbackChoice,
+    };
+    _stampEquippedCard(pub);
+    _stampEnabledPlaymats(pub);
+    final nick = arcadePlayerNickname?.trim() ?? '';
+    if (nick.isNotEmpty) {
+      pub['playerName'] = nick.substring(0, nick.length.clamp(0, 6));
+    }
+    await ref.update(pub);
+  }
+
 // Quick Match - Search for an open game or create one
   Future<void> _searchForGame() async {
     // Reset quickplay flags so this search is independent of any previous run (e.g. after arcade)
     _isInitializingNewGame = false;
     _isCreatingQuickMatchRoom = false;
+    final epoch = ++_quickMatchEpoch;
 
     // Light preparation - don't use _prepareForMultiplayer() as it resets too much
     turnTimer?.cancel();
@@ -722,14 +1313,12 @@ void _checkAndUpdateHighScore() {
     quickMatchSubscription = null;
 
     setState(() {
-      // Set up for quick match
+      // Stay on the home screen. The match starts only when Firebase says it is playing.
       isSearchingForGame = true;
       waitingForOpponent = false;
       showRoomSelection = false;
-      showInitialOverlay = false; // Hide the Play button overlay
       showCreateRoom = false;
       showJoinRoom = false;
-      gameMode = 'human'; // Set to human mode immediately
       connectionStatus = 'Searching for opponent...';
       gameOver = false;
       _hasEverConnected = false;
@@ -737,169 +1326,94 @@ void _checkAndUpdateHighScore() {
     });
 
     try {
-      // Ensure Firebase connection is active (may have gone idle during AI games)
-      FirebaseDatabase.instance.goOnline();
-      
+      if (!await _ensureQuickMatchReady()) {
+        if (mounted && epoch == _quickMatchEpoch) {
+          _resetToAIMode(
+            showError: true,
+            errorMessage: 'Could not reach the server. Check your connection.',
+          );
+        }
+        return;
+      }
+      if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame) return;
+
       _generatePlayerId();
-      print('QP: SEARCH_START playerId=$playerId');
-      
-      // Prefer newest rooms so we see the other player's room when they create right before us.
-      // orderByChild('createdAt').limitToLast(30) needs index on rooms/createdAt in Firebase Console.
-      final DatabaseReference roomsRef = FirebaseDatabase.instance.ref('rooms');
-      DataSnapshot? snapshot;
-      bool usedCreatedAtQuery = false;
-      try {
-        snapshot = await roomsRef
-            .orderByChild('createdAt')
-            .limitToLast(30)
-            .get();
-        usedCreatedAtQuery = true;
-        print('QP: QUERY_USED createdAt limitToLast(30)');
-      } catch (e) {
-        snapshot = null;
-        print('QP: QUERY_createdAt_FAILED error=$e');
-      }
-      if (snapshot == null || !snapshot.exists) {
-        try {
-          snapshot = await roomsRef
-              .orderByChild('isQuickMatch')
-              .equalTo(true)
-              .limitToFirst(20)
-              .get();
-          usedCreatedAtQuery = false;
-          print('QP: QUERY_USED isQuickMatch fallback limitToFirst(20)');
-        } catch (queryError) {
-          print('QP: QUERY_FALLBACK_FAILED error=$queryError');
-          snapshot = null;
-        }
-      }
-      final roomCount = (snapshot != null && snapshot.exists && snapshot.value is Map) ? (snapshot.value as Map).length : 0;
-      print('QP: QUERY_DONE query=${usedCreatedAtQuery ? "createdAt" : "isQuickMatch"} roomCount=$roomCount');
+      print('QP: SEARCH_START playerId=$playerId epoch=$epoch');
 
-      String? foundRoomCode;
-      final now = DateTime.now().millisecondsSinceEpoch;
-
-      if (snapshot != null && snapshot.exists) {
-        final rooms = snapshot.value as Map<dynamic, dynamic>;
-        // Iterate; if we used createdAt, prefer newest first (list is ascending by createdAt, so iterate reverse)
-        final entries = rooms.entries.toList();
-        final iter = usedCreatedAtQuery ? entries.reversed : entries;
-        for (var entry in iter) {
-          final roomData = entry.value as Map<dynamic, dynamic>?;
-          if (roomData == null) continue;
-          if (roomData['isQuickMatch'] != true) continue;
-          final gameState = roomData['gameState'] as String?;
-          final createdAtRaw = roomData['createdAt'];
-          int createdAt;
-          if (createdAtRaw is int) {
-            createdAt = createdAtRaw;
-          } else if (createdAtRaw is Map) {
-            createdAt = now;
-          } else {
-            continue;
-          }
-          final host = roomData['host'] as String?;
-          final players = roomData['players'] as Map<dynamic, dynamic>? ?? {};
-          final isWaiting = gameState == 'waiting';
-          final ageMs = now - createdAt;
-          final isRecent = ageMs < 120000;
-          final hasOnePlayer = players.length == 1;
-          final isNotOurs = host != playerId;
-          final passedFilters = isWaiting && hasOnePlayer && isNotOurs;
-          print('QP: ROOM ${entry.key}: state=$gameState players=${players.length} ageMs=$ageMs recent=$isRecent onePlayer=$hasOnePlayer notOurs=$isNotOurs pass=$passedFilters');
-          if (passedFilters) {
-            foundRoomCode = entry.key as String;
-            print('QP: FIRST_QUERY_JOINABLE room=$foundRoomCode (playerCount=1 waiting host!=$playerId)');
-            break;
-          }
-        }
-        if (foundRoomCode == null) {
-          print('QP: FIRST_QUERY_NO_JOINABLE checked=${rooms.length} (need waiting+1player+notOurs)');
-        }
-      } else {
-        print('QP: FIRST_QUERY_EMPTY snapshot null or empty');
-      }
-
-      // If no room yet, retry the query a few times so we catch the other player if they create right after us
-      const retryDelays = [600, 1200, 1800]; // ms
-      for (int r = 0; r < retryDelays.length && foundRoomCode == null; r++) {
-        print('QP: RETRY_WAIT attempt=${r + 1} delayMs=${retryDelays[r]}');
-        await Future.delayed(Duration(milliseconds: retryDelays[r]));
-        if (!mounted || !isSearchingForGame) {
-          print('QP: SEARCH_ABORTED cancelled or unmounted');
+      // Irodoku pattern: try open seats several times before hosting a lobby.
+      for (var attempt = 0; attempt < 6; attempt++) {
+        if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame) {
+          print('QP: SEARCH_ABORTED');
           return;
         }
-        try {
-          final retrySnap = usedCreatedAtQuery
-              ? await roomsRef.orderByChild('createdAt').limitToLast(30).get()
-              : await roomsRef.orderByChild('isQuickMatch').equalTo(true).limitToFirst(20).get();
-          final retryCount = (retrySnap.exists && retrySnap.value is Map) ? (retrySnap.value as Map).length : 0;
-          print('QP: RETRY_QUERY_DONE attempt=${r + 1} roomCount=$retryCount');
-          if (retrySnap.exists && retrySnap.value is Map) {
-            final rooms = retrySnap.value as Map<dynamic, dynamic>;
-            final entries = rooms.entries.toList();
-            final iter = usedCreatedAtQuery ? entries.reversed : entries;
-            for (var entry in iter) {
-              final roomData = entry.value as Map<dynamic, dynamic>?;
-              if (roomData == null || roomData['isQuickMatch'] != true) continue;
-              final gameState = roomData['gameState'] as String?;
-              final players = roomData['players'] as Map<dynamic, dynamic>? ?? {};
-              final host = roomData['host'] as String?;
-              if (gameState != 'waiting' || players.length != 1 || host == playerId) continue;
-              foundRoomCode = entry.key as String;
-              print('QP: RETRY_JOINABLE attempt=${r + 1} room=$foundRoomCode');
-              break;
-            }
-            if (foundRoomCode == null) print('QP: RETRY_NO_JOINABLE attempt=${r + 1} (no waiting+1player room)');
-          }
-        } catch (e) {
-          print('QP: RETRY_QUERY_ERROR attempt=${r + 1} error=$e');
+        final open = await _findOpenQuickMatchRoom();
+        if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame) return;
+        if (open != null) {
+          print('QP: SEARCH_JOIN attempt=${attempt + 1} room=$open');
+          if (await _joinQuickMatchRoom(open, epoch)) return;
         }
+        await Future.delayed(Duration(milliseconds: 120 + attempt * 80));
       }
 
-      if (foundRoomCode != null) {
-        print('QP: SEARCH_END action=JOIN room=$foundRoomCode');
-        await _joinQuickMatchRoom(foundRoomCode);
-      } else {
-        print('QP: SEARCH_END action=CREATE (no joinable room after retries)');
-        await _createQuickMatchRoom();
-      }
+      if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame) return;
+      print('QP: SEARCH_END action=CREATE');
+      await _createQuickMatchRoom(epoch);
     } catch (e) {
       print('QP: SEARCH_ERROR error=$e');
-      _resetToAIMode(showError: true, errorMessage: 'Connection error. Please try again.');
+      if (mounted && epoch == _quickMatchEpoch) {
+        _resetToAIMode(showError: true, errorMessage: 'Connection error. Please try again.');
+      }
     }
   }
 
-  Future<void> _createQuickMatchRoom() async {
+  Future<void> _createQuickMatchRoom(int epoch) async {
+    if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame) return;
     try {
-      roomCode = _generateRoomCode();
+      String? code;
+      for (var i = 0; i < 5; i++) {
+        final candidate = _generateRoomCode();
+        final existing = await FirebaseDatabase.instance.ref('rooms/$candidate').get();
+        if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame) return;
+        if (!existing.exists) {
+          code = candidate;
+          break;
+        }
+      }
+      if (code == null) {
+        _resetToAIMode(showError: true, errorMessage: 'Error creating game. Please try again.');
+        return;
+      }
+
+      roomCode = code;
       isHost = true;
-      gameMode = 'human';
-
-      final DatabaseReference roomRef =
-          FirebaseDatabase.instance.ref('rooms/$roomCode');
-
-      print('QP: CREATE_START room=$roomCode playerId=$playerId');
+      final roomRef = FirebaseDatabase.instance.ref('rooms/$code');
+      print('QP: CREATE_START room=$code playerId=$playerId');
 
       setState(() {
         waitingForOpponent = true;
         isSearchingForGame = true; // Keep this true while waiting
-        showInitialOverlay = false; // Ensure Play button overlay is hidden
         connectionStatus = 'Waiting for opponent...';
       });
 
-      // Start listener BEFORE writing so we don't miss the opponent's join event
+      // Start listener BEFORE writing so we don't miss the opponent's join event.
+      // onDisconnect removes the lobby if this device drops before the match starts.
       _isCreatingQuickMatchRoom = true;
-      print('QP: CREATE_LISTENER_ATTACH room=$roomCode (before set)');
+      print('QP: CREATE_LISTENER_ATTACH room=$code (before set)');
       _listenToRoom();
+      try {
+        await roomRef.onDisconnect().remove();
+      } catch (e) {
+        print('QP: CREATE_ON_DISCONNECT_FAIL room=$code error=$e');
+      }
 
-      final now = DateTime.now().millisecondsSinceEpoch;
+      // Server-offset time so peers with skewed device clocks still see this lobby.
+      final now = _qpNowMs();
       await roomRef.set({
         'host': playerId,
         'players': {playerId!: true},
         'gameState': 'waiting',
         'isQuickMatch': true, // Mark as quick match room
-        'createdAt': now, // Client timestamp so room is immediately discoverable by query
+        'createdAt': now,
         'turn': playerId,
         'field': [],
         'activityLog': [],
@@ -913,115 +1427,132 @@ void _checkAndUpdateHighScore() {
         'prizeCardCounts': {},
         'drawPileSizes': {},
         'modifierAssignments': {},
-      });
+      }).timeout(_quickMatchNetTimeout);
       _isCreatingQuickMatchRoom = false;
-      print('QP: CREATE_SET_DONE room=$roomCode createdAt=$now (waiting for opponent)');
+      print('QP: CREATE_SET_DONE room=$code createdAt=$now (waiting for opponent)');
 
-      // Publish local player's selected cardback to Firebase so opponent can see it
-      try {
-        final ref = FirebaseDatabase.instance.ref('rooms/$roomCode/playerSettings/$playerId');
-        final pub = <String, dynamic>{
-          'cardbackAsset': CardWidget.defaultCardBackAsset,
-          'choice': cardbackChoice,
-        };
-        final nick = arcadePlayerNickname?.trim() ?? '';
-        if (nick.isNotEmpty) {
-          pub['playerName'] = nick.substring(0, nick.length.clamp(0, 6));
-        }
-        await ref.update(pub);
-        print('QP: CREATE_CARDBACK_OK room=$roomCode');
-      } catch (e) {
-        print('QP: CREATE_CARDBACK_FAIL room=$roomCode error=$e');
-      }
-    } catch (e) {
-      print('QP: CREATE_ERROR error=$e');
-      _resetToAIMode(showError: true, errorMessage: 'Error creating game. Please try again.');
-    }
-  }
-
-  Future<void> _joinQuickMatchRoom(String code) async {
-    try {
-      roomCode = code;
-      isHost = false;
-      gameMode = 'human';
-
-      final DatabaseReference roomRef =
-          FirebaseDatabase.instance.ref('rooms/$roomCode');
-
-      print('QP: JOIN_START room=$code playerId=$playerId');
-
-      const int maxAttempts = 3;
-      const List<int> backoffMs = [0, 300, 600]; // 0, then 300ms, then 600ms before retry
-      TransactionResult? result;
-      for (int attempt = 0; attempt < maxAttempts; attempt++) {
-        if (attempt > 0) {
-          print('QP: JOIN_TX_RETRY attempt=$attempt delayMs=${backoffMs[attempt]}');
-          await Future.delayed(Duration(milliseconds: backoffMs[attempt]));
-          if (!mounted || !isSearchingForGame) return;
-        }
-        result = await roomRef.runTransaction((data) {
-          if (data == null) return Transaction.abort();
-          final roomData = data as Map<dynamic, dynamic>;
-          final players = roomData['players'] as Map<dynamic, dynamic>? ?? {};
-          if (players.length >= 2 || roomData['gameState'] != 'waiting') {
-            return Transaction.abort();
-          }
-          players[playerId!] = true;
-          roomData['players'] = players;
-          return Transaction.success(roomData);
-        });
-        print('QP: JOIN_TX room=$code attempt=${attempt + 1} committed=${result.committed}');
-        if (result.committed) break;
-      }
-
-      if (result == null || !result.committed) {
-        print('QP: JOIN_FAIL room=$code all $maxAttempts attempts failed -> re-search');
-        await _searchForGame();
+      if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame || roomCode != code) {
+        _isIntentionallyLeaving = true;
+        gameSubscription?.cancel();
+        gameSubscription = null;
+        try {
+          await roomRef.onDisconnect().cancel();
+          await roomRef.remove();
+        } catch (_) {}
+        _isIntentionallyLeaving = false;
         return;
       }
 
-      // Get host's player ID for opponent tracking
-      final snapshot = await roomRef.get();
-      if (snapshot.exists) {
-        final data = snapshot.value as Map<dynamic, dynamic>;
-        final hostId = data['host'] as String?;
-        if (hostId != null && hostId != playerId) {
-          opponentId = hostId;
-        }
-      }
-
-      setState(() {
-        waitingForOpponent = true;
-        showInitialOverlay = false; // Ensure Play button overlay is hidden
-        connectionStatus = 'Joining game...';
-      });
-
-      print('QP: JOIN_LISTENER_ATTACH room=$roomCode');
-      _listenToRoom();
-
-      // Publish local player's selected cardback to Firebase so opponent can see it
       try {
-        final ref = FirebaseDatabase.instance.ref('rooms/$roomCode/playerSettings/$playerId');
-        final pub = <String, dynamic>{
-          'cardbackAsset': CardWidget.defaultCardBackAsset,
-          'choice': cardbackChoice,
-        };
-        final nick = arcadePlayerNickname?.trim() ?? '';
-        if (nick.isNotEmpty) {
-          pub['playerName'] = nick.substring(0, nick.length.clamp(0, 6));
-        }
-        await ref.update(pub);
-        print('QP: JOIN_DONE room=$roomCode cardback published (waiting for host to start)');
+        await _publishQuickMatchPresence(code);
+        print('QP: CREATE_CARDBACK_OK room=$code');
       } catch (e) {
-        print('QP: JOIN_CARDBACK_FAIL room=$roomCode error=$e');
+        print('QP: CREATE_CARDBACK_FAIL room=$code error=$e');
       }
+
+      unawaited(_yieldLobbyIfEarlierExists(epoch, code, now));
     } catch (e) {
-      print('QP: JOIN_ERROR room=$roomCode error=$e -> re-search');
-      await _searchForGame();
+      _isCreatingQuickMatchRoom = false;
+      print('QP: CREATE_ERROR error=$e');
+      final orphan = roomCode;
+      if (isHost && orphan != null) {
+        try {
+          final ref = FirebaseDatabase.instance.ref('rooms/$orphan');
+          await ref.onDisconnect().cancel();
+          await ref.remove();
+        } catch (_) {}
+      }
+      if (mounted && epoch == _quickMatchEpoch) {
+        _resetToAIMode(showError: true, errorMessage: 'Error creating game. Please try again.');
+      }
+    }
+  }
+
+  /// Seats this player with a direct write, then re-reads the seat list.
+  /// A whole-room transaction reports committed: false on joinable rooms, so it is not used.
+  Future<bool> _joinQuickMatchRoom(String code, int epoch) async {
+    if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame || playerId == null) {
+      return false;
+    }
+    final roomRef = FirebaseDatabase.instance.ref('rooms/$code');
+    print('QP: JOIN_START room=$code playerId=$playerId');
+    try {
+      final before = await roomRef.get();
+      if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame) return false;
+      if (!before.exists || before.value is! Map) return false;
+      final room = Map<dynamic, dynamic>.from(before.value as Map);
+      if (room['isQuickMatch'] != true || room['gameState']?.toString() != 'waiting') {
+        return false;
+      }
+      final existing = room['players'] is Map
+          ? Map<dynamic, dynamic>.from(room['players'] as Map)
+          : <dynamic, dynamic>{};
+      if (existing.length >= 2) return false;
+
+      try {
+        await _publishQuickMatchPresence(code);
+      } catch (e) {
+        print('QP: JOIN_SETTINGS_EARLY_FAIL room=$code error=$e');
+      }
+
+      if (!existing.containsKey(playerId)) {
+        await roomRef.child('players').child(playerId!).set(true);
+      }
+
+      final after = await roomRef.child('players').get();
+      if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame) {
+        try {
+          await roomRef.child('players').child(playerId!).remove();
+          await roomRef.child('playerSettings').child(playerId!).remove();
+        } catch (_) {}
+        return false;
+      }
+      if (after.value is! Map) return false;
+      final seated = Map<dynamic, dynamic>.from(after.value as Map);
+      if (!seated.containsKey(playerId) || seated.length > 2) {
+        print('QP: JOIN_RETRACT room=$code seated=${seated.length}');
+        try {
+          await roomRef.child('players').child(playerId!).remove();
+          await roomRef.child('playerSettings').child(playerId!).remove();
+        } catch (_) {}
+        return false;
+      }
+
+      roomCode = code;
+      isHost = false;
+      final hostId = room['host']?.toString();
+      if (hostId != null && hostId != playerId) opponentId = hostId;
+
+      if (mounted) {
+        setState(() {
+          waitingForOpponent = true;
+          isSearchingForGame = true;
+          connectionStatus = 'Waiting for opponent...';
+        });
+      }
+
+      print('QP: JOIN_LISTENER_ATTACH room=$code');
+      _listenToRoom();
+      try {
+        await roomRef.child('players').child(playerId!).onDisconnect().remove();
+      } catch (e) {
+        print('QP: JOIN_ON_DISCONNECT_FAIL room=$code error=$e');
+      }
+      try {
+        await _publishQuickMatchPresence(code);
+        print('QP: JOIN_DONE room=$code (waiting for host to start)');
+      } catch (e) {
+        print('QP: JOIN_CARDBACK_FAIL room=$code error=$e');
+      }
+      return true;
+    } catch (e) {
+      print('QP: JOIN_ERROR room=$code error=$e');
+      return false;
     }
   }
 
   void _cancelQuickMatch() {
+    _quickMatchEpoch++;
     // Set flag to prevent listener from firing disconnect events
     _isIntentionallyLeaving = true;
 
@@ -1030,10 +1561,12 @@ void _checkAndUpdateHighScore() {
     gameSubscription?.cancel();
     gameSubscription = null;
 
-    // If we created a room, delete it
+    // If we created a room, delete it and drop the waiting-lobby disconnect hook
     final roomToDelete = roomCode;
     if (isHost && roomToDelete != null) {
-      FirebaseDatabase.instance.ref('rooms/$roomToDelete').remove();
+      final ref = FirebaseDatabase.instance.ref('rooms/$roomToDelete');
+      ref.onDisconnect().cancel();
+      ref.remove();
     }
     
     setState(() {
@@ -1107,6 +1640,8 @@ void _checkAndUpdateHighScore() {
           'cardbackAsset': CardWidget.defaultCardBackAsset,
           'choice': cardbackChoice,
         };
+        _stampEquippedCard(pub);
+        _stampEnabledPlaymats(pub);
         final nick = arcadePlayerNickname?.trim() ?? '';
         if (nick.isNotEmpty) {
           pub['playerName'] = nick.substring(0, nick.length.clamp(0, 6));
@@ -1166,6 +1701,25 @@ void _checkAndUpdateHighScore() {
         return;
       }
 
+      // Publish the equipped playmats before taking a seat, so the host's
+      // table pick can include them as soon as it sees two players.
+      try {
+        final ref = FirebaseDatabase.instance.ref('rooms/$roomCode/playerSettings/$playerId');
+        final pub = <String, dynamic>{
+          'cardbackAsset': CardWidget.defaultCardBackAsset,
+          'choice': cardbackChoice,
+        };
+        _stampEquippedCard(pub);
+        _stampEnabledPlaymats(pub);
+        final nick = arcadePlayerNickname?.trim() ?? '';
+        if (nick.isNotEmpty) {
+          pub['playerName'] = nick.substring(0, nick.length.clamp(0, 6));
+        }
+        await ref.update(pub);
+      } catch (e) {
+        print('DEBUG: Failed to publish settings before join: $e');
+      }
+
       // Add the new player
       await roomRef.child('players').child(playerId!).set(true);
 
@@ -1191,6 +1745,8 @@ void _checkAndUpdateHighScore() {
           'cardbackAsset': CardWidget.defaultCardBackAsset,
           'choice': cardbackChoice,
         };
+        _stampEquippedCard(pub);
+        _stampEnabledPlaymats(pub);
         final nick = arcadePlayerNickname?.trim() ?? '';
         if (nick.isNotEmpty) {
           pub['playerName'] = nick.substring(0, nick.length.clamp(0, 6));
@@ -1222,7 +1778,7 @@ void _checkAndUpdateHighScore() {
       if (showError && errorMessage.isNotEmpty) {
         // Show the Versus Mode modal with error message
         showRoomSelection = true;
-        showInitialOverlay = false;
+        showInitialOverlay = true;
         connectionStatus = errorMessage;
       } else {
         // Return to initial state
@@ -1248,7 +1804,7 @@ void _checkAndUpdateHighScore() {
       _hasEverConnected = false;
       // Go back to Versus Mode modal so they can try again
       showRoomSelection = true;
-      showInitialOverlay = false;
+      showInitialOverlay = true;
       connectionStatus = 'Room closed. Please try again.';
     });
   }
@@ -1307,6 +1863,11 @@ void _checkAndUpdateHighScore() {
         if (isHost && players.length == 2 && gameState == 'waiting' && !_isInitializingNewGame) {
           _isInitializingNewGame = true;
           final opponentIdForInit = opponentId; // Capture for async call
+          final lobbyCode = roomCode;
+          if (lobbyCode != null) {
+            // Stop deleting the whole room once a match is forming.
+            FirebaseDatabase.instance.ref('rooms/$lobbyCode').onDisconnect().cancel();
+          }
           print('QP: HOST_SAW_2_PLAYERS room=$roomCode opponentId=$opponentIdForInit -> _initializeCompleteGameState()');
           Future.microtask(() async {
             if (!mounted || opponentIdForInit == null) {
@@ -1329,11 +1890,19 @@ void _checkAndUpdateHighScore() {
           print('QP: ON_PLAYING room=$roomCode waitingForOpponent=$waitingForOpponent isHost=$isHost -> updateGame');
           // Mark that we've successfully connected
           _hasEverConnected = true;
+          final liveCode = roomCode;
+          final me = playerId;
+          if (liveCode != null && me != null) {
+            final liveRef = FirebaseDatabase.instance.ref('rooms/$liveCode');
+            liveRef.onDisconnect().cancel();
+            liveRef.child('players').child(me).onDisconnect().remove();
+          }
           
-          // CRITICAL FIX: Always ensure showInitialOverlay is false during active multiplayer games
+          // The match is live. Leave the home screen only now.
           final wasWaitingForOpponent = waitingForOpponent;
-          if (waitingForOpponent || showInitialOverlay) {
+          if (waitingForOpponent || showInitialOverlay || gameMode != 'human') {
             setState(() {
+              gameMode = 'human';
               waitingForOpponent = false;
               isSearchingForGame = false;
               showInitialOverlay = false;
@@ -1425,8 +1994,22 @@ void _checkAndUpdateHighScore() {
             .toList();
       }
 
+      // One table for both players. The pool is the original six plus every
+      // recolor either player has turned on, including ones only one of them
+      // has unlocked.
+      final sharedRecolors = await _sharedMatchRecolors(roomRef);
+      final nextPlaymat = advancePlaymat(
+        backgrounds: backgrounds,
+        currentIndex: currentBackgroundIndex,
+        enabledRecolors: sharedRecolors,
+        random: Random(),
+      );
+      final playmatAsset = nextPlaymat.backgrounds[nextPlaymat.index];
+      if (mounted) setState(() => _applySharedPlaymat(playmatAsset));
+
       // Initialize complete game state with modifier assignments
       final updates = {
+        'playmat': playmatAsset,
         'gameState': 'playing',
         'turn': gameFirstPlayer,
         'field': [],
@@ -1646,9 +2229,10 @@ void _checkAndUpdateHighScore() {
           });
         }
 
-        // CRITICAL FIX: Always ensure showInitialOverlay is false during active multiplayer games
-        if (waitingForOpponent || showInitialOverlay) {
+        // Leave the home screen only once the shared match is actually playing.
+        if (waitingForOpponent || showInitialOverlay || gameMode != 'human') {
           setState(() {
+            gameMode = 'human';
             waitingForOpponent = false;
             isSearchingForGame = false;
             showInitialOverlay = false;
@@ -1713,6 +2297,8 @@ void _checkAndUpdateHighScore() {
         // CRITICAL FIX: Only trust Firebase for turn state
         isPlayerTurn = newTurnState;
 
+        _applySharedPlaymat(data['playmat']?.toString());
+
         // Read player-specific settings (like selected cardback) from Firebase
         final playerSettings = data['playerSettings'] as Map<dynamic, dynamic>? ?? {};
         print('DEBUG: playerSettings payload from Firebase: $playerSettings');
@@ -1725,17 +2311,7 @@ void _checkAndUpdateHighScore() {
               asset = settingsMap['cardbackAsset'] as String?;
             } else if (settingsMap.containsKey('choice')) {
               final choice = settingsMap['choice'] as String?;
-              if (choice == 'Opal') {
-                asset = 'assets/images/cardback5.png';
-              } else if (choice == 'Amethyst') {
-                asset = 'assets/images/cardback4.png';
-              } else if (choice == 'Amber') {
-                asset = 'assets/images/cardback3.png';
-              } else if (choice == 'Onyx') {
-                asset = 'assets/images/cardback2.png';
-              } else {
-                asset = 'assets/images/cardback.png';
-              }
+              asset = cardbackForName(choice).asset;
             }
 
             if (asset != null) {
@@ -1745,6 +2321,12 @@ void _checkAndUpdateHighScore() {
             if (name != null && name.isNotEmpty) {
               playerNames[pid] = name.substring(0, name.length.clamp(0, 6));
             }
+            final equipped = settingsMap['equippedCard']?.toString();
+            if (equipped != null && equipped.startsWith('card:')) {
+              playerEquippedCards[pid] = equipped;
+            } else {
+              playerEquippedCards.remove(pid);
+            }
           }
           print('DEBUG: populated playerCardbackAssets: $playerCardbackAssets');
         }
@@ -1752,6 +2334,7 @@ void _checkAndUpdateHighScore() {
         // Track previous field length to detect opponent card plays
         final previousFieldLength = field.length;
         field = List<String>.from(fieldData.cast<String>());
+        _syncFieldOwnersToField();
 
         final parsedFieldAceHistory =
             _parseFieldAceValueHistoryFromFirebase(data['fieldAceValueHistory']);
@@ -2048,6 +2631,7 @@ void _checkAndUpdateHighScore() {
             // Turn switched AWAY from me
             message = "Opponent's turn!";
             turnTimer?.cancel();
+            _openingDealGate?.cancel();
             clearSelections();
             activePlayerModifier = null; // Clears any selected modifiers
             showModifierSelection = false;
@@ -2263,6 +2847,7 @@ void _checkAndUpdateHighScore() {
     // CRITICAL FIX: Reset local game state for non-host before processing new game
     // This clears old field, cards, modifiers, etc.
     field = [];
+    fieldPlayedByPlayer = [];
     activityLog.clear();
     fieldAceValue = null;
     fieldAceValueHistory.clear();
@@ -2488,10 +3073,6 @@ void _checkAndUpdateHighScore() {
 
   Future<void> _startRematch() async {
     print('DEBUG _startRematch: Called. roomCode=$roomCode, playerId=$playerId, opponentId=$opponentId, isHost=$isHost');
-    setState(() {
-      currentBackgroundIndex =
-          (currentBackgroundIndex + 1) % backgrounds.length;
-    });
 
     if (roomCode == null || playerId == null || opponentId == null) {
       print('DEBUG _startRematch: Early return - missing roomCode/playerId/opponentId');
@@ -2588,6 +3169,7 @@ void _checkAndUpdateHighScore() {
         timerSeconds = 0;
         _isOpponentTurnRunning = false;
         // Reset playmat rotation to initial
+        backgrounds = List<String>.of(GameVisuals.playmats);
         currentBackgroundIndex = 0;
         _gameSessionId = 0;
       });
@@ -2603,14 +3185,16 @@ void _checkAndUpdateHighScore() {
     // Show a floating snackbar only if we were actually connected
     if (shouldShowMessage && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('opponent left!', style: const TextStyle(fontFamily: 'Balatro')),
-          behavior: SnackBarBehavior.floating,
-          backgroundColor: Colors.black87,
-          margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-          elevation: 6,
-          duration: const Duration(seconds: 2),
-        ),
+        GameVisuals.isTactile
+            ? gameSnackBar('opponent left!', error: true)
+            : SnackBar(
+                content: Text('opponent left!', style: const TextStyle(fontFamily: GameVisuals.fontFamily)),
+                behavior: SnackBarBehavior.floating,
+                backgroundColor: Colors.black87,
+                margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                elevation: 6,
+                duration: const Duration(seconds: 2),
+              ),
       );
     }
 
@@ -2647,7 +3231,7 @@ void _checkAndUpdateHighScore() {
     });
 
     // Resume AI game if we were in AI mode and the initial overlay is not shown
-    if (gameMode == 'ai' && !gameOver && !showInitialOverlay) {
+    if (_againstAi && !gameOver && !showInitialOverlay) {
       setState(() {
         message = isPlayerTurn ? "Your turn!" : "Opponent's turn!";
       });
@@ -2689,6 +3273,8 @@ void _checkAndUpdateHighScore() {
     
     try {
       turnTimer?.cancel();
+      _openingDealGate?.cancel();
+      _openingDealGate = null;
       gameSubscription?.cancel();
       gameSubscription = null;
       quickMatchSubscription?.cancel();
@@ -2720,6 +3306,7 @@ void _checkAndUpdateHighScore() {
 
       // Show initial overlay and clear transient UI state
       showInitialOverlay = true;
+      showUnlocks = false;
       showRoomSelection = false;
       showCreateRoom = false;
       showJoinRoom = false;
@@ -2732,9 +3319,19 @@ void _checkAndUpdateHighScore() {
 
       // Reset dynamic single-player state
       winStreak = 0;
+      trialsStreak = 0;
+      _trial = null;
+      _trialsBriefing = false;
+      _trialScoredWithMod = false;
+      _trialFinalPlayOk = false;
+      _trialModUsedThisTurn = false;
+      _trialModRemaining = 0;
+      _trialEquipPending = false;
+      _trialWasCompleted = false;
       timerSeconds = 0;
       _isOpponentTurnRunning = false;
       // Reset playmat rotation to initial
+      backgrounds = List<String>.of(GameVisuals.playmats);
       currentBackgroundIndex = 0;
       _gameSessionId = 0;
     });
@@ -2825,8 +3422,21 @@ void _checkAndUpdateHighScore() {
     }
   }
 
+  void _syncFieldOwnersToField() {
+    if (fieldPlayedByPlayer.length > field.length) {
+      fieldPlayedByPlayer = fieldPlayedByPlayer.sublist(0, field.length);
+    }
+    while (fieldPlayedByPlayer.length < field.length) {
+      fieldPlayedByPlayer.add(false);
+    }
+  }
+
+  bool _playerPlayedFieldCard(int index) =>
+      index >= 0 && index < fieldPlayedByPlayer.length && fieldPlayedByPlayer[index];
+
   void _resetGameState() {
     field = [];
+    fieldPlayedByPlayer = [];
     activityLog.clear();
     fieldAceValue = null;
     fieldAceValueHistory.clear();
@@ -2870,6 +3480,551 @@ void _checkAndUpdateHighScore() {
     _assignRandomModifiers();
   }
 
+  @visibleForTesting
+  void debugSatisfyTrialObjective() {
+    _trialScoredWithMod = true;
+    _trialFinalPlayOk = true;
+  }
+
+  @visibleForTesting
+  void loadTrial(TrialSpec spec, {int? streak, bool rotateBackground = false}) {
+    turnTimer?.cancel();
+    _openingDealGate?.cancel();
+    _openingDealGate = null;
+    final wasCompleted = completedTrials.contains(trialCompletionId(spec) ?? '');
+    setState(() {
+      if (streak != null) trialsStreak = streak;
+      _trial = spec;
+      _trialScoredWithMod = false;
+      _trialFinalPlayOk = false;
+      _trialModUsedThisTurn = false;
+      _trialModRemaining = 0;
+      _trialEquipPending = false;
+      _trialWasCompleted = wasCompleted;
+      _trialsBriefing = true;
+      aiDifficulty = 3;
+      gameMode = 'trials';
+      showInitialOverlay = false;
+      gameOver = false;
+      winner = null;
+      isPlayerTurn = true;
+    });
+    _setupGame(rotateBackground: rotateBackground);
+  }
+
+  void _beginTrial({required bool keepStreak, bool rotateBackground = false}) {
+    loadTrial(TrialSpec.roll(Random()), streak: keepStreak ? null : 0, rotateBackground: rotateBackground);
+  }
+
+  void _dismissTrialsBriefing() {
+    if (!_trialsBriefing) return;
+    setState(() => _trialsBriefing = false);
+    if (isPlayerTurn && !gameOver) startTimer();
+  }
+
+  void _applyTrialSetup() {
+    final spec = _trial;
+    if (gameMode != 'trials' || spec == null) return;
+    final playerStocks = playerStockCount(spec.kind);
+    final opponentStocks = opponentStockCount(spec.kind);
+    if (playerStocks != null) {
+      playerPrizeCards = playerDeck.sublist(0, playerStocks);
+      playerHand = playerDeck.sublist(playerStocks, playerStocks + 2);
+      playerDrawPile = playerDeck.sublist(playerStocks + 2);
+    }
+    if (opponentStocks != null) {
+      if (opponentPrizeCards.length > opponentStocks) {
+        opponentPrizeCards = opponentPrizeCards.sublist(0, opponentStocks);
+      } else if (opponentPrizeCards.length < opponentStocks) {
+        opponentPrizeCards = opponentDeck.sublist(0, opponentStocks);
+        opponentHand = opponentDeck.sublist(opponentStocks, opponentStocks + 2);
+        opponentDrawPile = opponentDeck.sublist(opponentStocks + 2);
+        if (_againstAi) {
+          opponentActualHand = List.from(opponentHand);
+          opponentActualDrawPile = List.from(opponentDrawPile);
+        }
+      }
+    }
+    final modCount = trialModifierCount(spec.kind);
+    if (modCount != null) {
+      final pool = List<String>.from(allModifiers)..shuffle(Random());
+      playerAvailableModifiers = pool.take(modCount).toList();
+      opponentAvailableModifiers = pool.skip(modCount).take(modCount).toList();
+      playerModifiers = {for (final m in playerAvailableModifiers) m: false};
+      opponentModifiers = {for (final m in opponentAvailableModifiers) m: false};
+    } else if (spec.kind == TrialKind.noModifiers) {
+      playerAvailableModifiers = [];
+      playerModifiers = {};
+    } else if (spec.kind == TrialKind.modifierPoint && spec.modifier != null) {
+      final modifier = spec.modifier!;
+      playerAvailableModifiers = [modifier, modifier, modifier];
+      playerModifiers = {modifier: false};
+      _trialModRemaining = 3;
+    }
+    if (spec.kind == TrialKind.evens || spec.kind == TrialKind.odds) {
+      playerDeck = parityDeck(evens: spec.kind == TrialKind.evens, random: Random());
+      playerPrizeCards = playerDeck.sublist(0, 3);
+      playerHand = playerDeck.sublist(3, 5);
+      playerDrawPile = playerDeck.sublist(5);
+    } else if (spec.kind == TrialKind.highs || spec.kind == TrialKind.lows) {
+      playerDeck = spec.kind == TrialKind.highs ? highsDeck(Random()) : lowsDeck(Random());
+      playerPrizeCards = playerDeck.sublist(0, 3);
+      playerHand = playerDeck.sublist(3, 5);
+      playerDrawPile = playerDeck.sublist(5);
+    }
+    if (usesSharedTrialClock(spec.kind)) {
+      timerSeconds = trialClockSeconds(spec.kind);
+    }
+  }
+
+  void _markModifierUsed(String modifier) {
+    final spec = _trial;
+    if (gameMode == 'trials' && spec?.kind == TrialKind.modifierPoint && modifier == spec!.modifier) {
+      if (_trialModRemaining > 0) {
+        _trialModRemaining--;
+        _trialModUsedThisTurn = true;
+      }
+      playerModifiers[modifier] = _trialModRemaining <= 0;
+      return;
+    }
+    playerModifiers[modifier] = true;
+  }
+
+  bool _modifierShownUsed(int index) {
+    if (index < 0 || index >= playerAvailableModifiers.length) return false;
+    final name = playerAvailableModifiers[index];
+    final spec = _trial;
+    if (gameMode == 'trials' && spec?.kind == TrialKind.modifierPoint && name == spec!.modifier) {
+      return index >= _trialModRemaining;
+    }
+    return playerModifiers[name] ?? false;
+  }
+
+  bool get _trialAllowsMatchingPlay =>
+      gameMode == 'trials' && _trial?.kind == TrialKind.matchingOnly;
+
+  bool _reachesFieldTarget(double result, double target) {
+    return reachesFieldTarget(result, target, allowMatch: _trialAllowsMatchingPlay);
+  }
+
+  bool _trialAllowsPrize(String? modifier, List<String> ops, {FieldPlayRelation? relation}) {
+    return playGrantsTrialPrize(
+      gameMode == 'trials' ? _trial : null,
+      modifier: modifier,
+      ops: ops,
+      relation: relation,
+    );
+  }
+
+  /// How the play landed vs the prior field card (double / half / match).
+  FieldPlayRelation? _playFieldRelation(
+    List<String> playedCards,
+    List<String> ops,
+    String lastFieldCard,
+    List<int> aceOverrides, {
+    String? appliedModifier,
+    int? lastFieldAceValue,
+  }) {
+    final values = <double>[];
+    var aceIdx = 0;
+    for (final card in playedCards) {
+      if (card == 'a') {
+        final aceValue = aceIdx < aceOverrides.length ? aceOverrides[aceIdx] : 14;
+        values.add(cardValue('a', aceOverride: aceValue));
+        aceIdx++;
+      } else {
+        values.add(cardValue(card));
+      }
+    }
+    if (values.isEmpty) return null;
+    var result = values[0];
+    for (var i = 1; i < values.length; i++) {
+      if (i - 1 < ops.length && ops[i - 1] == '+') {
+        result += values[i];
+      } else if (i - 1 < ops.length) {
+        result -= values[i];
+      }
+    }
+    if (appliedModifier == '2x') {
+      result *= 2;
+    } else if (appliedModifier == '+3') {
+      result += 3;
+    } else if (appliedModifier == '+5') {
+      result += 5;
+    } else if (appliedModifier == '+1.5') {
+      result += 1.5;
+    } else if (appliedModifier == '-3') {
+      result -= 3;
+    } else if (appliedModifier == '-1') {
+      result -= 1;
+    } else if (appliedModifier == '+1') {
+      result += 1;
+    } else if (appliedModifier == '+11') {
+      result += 11;
+    } else if (appliedModifier == '-0.5') {
+      result -= 0.5;
+    }
+    final lastVal = lastFieldCard == 'a' && lastFieldAceValue != null
+        ? cardValue('a', aceOverride: lastFieldAceValue)
+        : cardValue(lastFieldCard);
+    return fieldPlayRelation(result, lastVal);
+  }
+
+  void _noteTrialPoint(int prizesBefore, String? modifier, List<String> cards, List<int> aceValues) {
+    final spec = _trial;
+    if (gameMode != 'trials' || spec == null) return;
+    if (spec.kind == TrialKind.modifierPoint && (modifier == spec.modifier || _trialModUsedThisTurn)) {
+      _trialScoredWithMod = true;
+    }
+    if (playerPrizeCards.isEmpty) {
+      _trialFinalPlayOk = winningPlayUsesCard(spec, cards, aceValues);
+    }
+    if (prizesBefore == 3 && playerPrizeCards.length == 2 && spec.kind == TrialKind.finalCard) {
+      _trialEquipPending = true;
+    }
+  }
+
+  void _equipTrialCard() {
+    final rank = _trial?.card;
+    if (rank == null || gameMode != 'trials') return;
+    if (playerHand.contains(rank)) return;
+    final fromDraw = playerDrawPile.indexOf(rank);
+    if (fromDraw >= 0) {
+      playerHand.add(playerDrawPile.removeAt(fromDraw));
+    } else {
+      playerHand.add(rank);
+    }
+    if (playerHand.length > playerMaxHandSize) playerMaxHandSize = playerHand.length;
+  }
+
+  bool _trialObjectiveMet() {
+    final spec = _trial;
+    if (spec == null) return true;
+    return trialObjectiveMet(spec, scoredWithMod: _trialScoredWithMod, finalPlayOk: _trialFinalPlayOk);
+  }
+
+  Widget _buildTrialsBriefing(bool isMobile) {
+    final label = _trial?.label ?? '';
+    final body = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          label,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontFamily: GameVisuals.fontFamily,
+            fontSize: isMobile ? 28 : 34,
+            height: 1.05,
+            fontWeight: FontWeight.w800,
+            color: TactilePalette.ink,
+          ),
+        ),
+        const SizedBox(height: 18),
+        TactileSlabButton(
+          key: const ValueKey('tactile-trial-go'),
+          label: 'Go',
+          color: TactilePalette.trialsViolet,
+          textColor: TactilePalette.ink,
+          width: 180,
+          height: 54,
+          fontSize: 24,
+          depth: 6,
+          onPressed: _dismissTrialsBriefing,
+        ),
+      ],
+    );
+    if (!GameVisuals.isTactile) {
+      return Positioned.fill(
+        child: Container(color: Colors.black54, child: Center(child: body)),
+      );
+    }
+    return _tactileModalFrame(
+      isMobile: isMobile,
+      scrim: GameVisuals.homeScrim,
+      panelKey: const ValueKey('tactile-trial-briefing'),
+      color: _trialWasCompleted ? TactilePalette.trialCompleteFill : TactilePalette.cream,
+      child: body,
+    );
+  }
+
+  Widget _buildUnlocksPage(bool isMobile) {
+    const modAspect = 0.78;
+    return Positioned.fill(
+      child: Container(
+        key: const ValueKey('tactile-unlocks-page'),
+        color: GameVisuals.homeScrim,
+        child: SafeArea(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(isMobile ? 16 : 28, 12, isMobile ? 16 : 28, 12),
+            child: SizedBox(
+              height: MediaQuery.of(context).size.height - (isMobile ? 48 : 64),
+              child: TactilePanel(
+              child: Column(
+                children: [
+                  Text(
+                    'Unlocks',
+                    style: TextStyle(
+                      fontFamily: GameVisuals.fontFamily,
+                      fontSize: isMobile ? 28 : 34,
+                      height: 1,
+                      color: TactilePalette.ink,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      _unlockTab('cardbacks', 'Cardbacks'),
+                      const SizedBox(width: 8),
+                      _unlockTab('cards', 'Cards'),
+                      const SizedBox(width: 8),
+                      _unlockTab('mods', 'Mods'),
+                      const SizedBox(width: 8),
+                      _unlockTab('playmats', 'Playmats'),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Expanded(child: _unlocksGrid(isMobile, modAspect)),
+                  const SizedBox(height: 12),
+                  TactileSlabButton(
+                    key: const ValueKey('tactile-unlocks-close'),
+                    label: 'Close',
+                    color: TactilePalette.unlocksBlue,
+                    textColor: TactilePalette.ink,
+                    width: 160,
+                    height: 48,
+                    fontSize: 18,
+                    depth: 6,
+                    onPressed: () => setState(() => showUnlocks = false),
+                  ),
+                ],
+              ),
+            ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _unlockTab(String id, String label) {
+    final selected = unlocksTab == id;
+    return Expanded(
+      child: GestureDetector(
+        key: ValueKey('unlock-tab-$id'),
+        onTap: () => setState(() => unlocksTab = id),
+        child: Container(
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          decoration: BoxDecoration(
+            color: selected ? TactilePalette.ink : TactilePalette.cream,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: TactilePalette.ink, width: 2.5),
+          ),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              label,
+              style: TextStyle(
+                fontFamily: GameVisuals.fontFamily,
+                fontSize: 13,
+                height: 1,
+                fontWeight: FontWeight.w800,
+                color: selected ? TactilePalette.cream : TactilePalette.ink,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _unlocksGrid(bool isMobile, double modAspect) {
+    late final int columns;
+    late final double aspect;
+    late final List<Widget> tiles;
+    switch (unlocksTab) {
+      case 'cards':
+        columns = isMobile ? 4 : 7;
+        aspect = kTactileCardAspect;
+        tiles = [
+          for (final rank in TrialSpec.uniqueCardRanks)
+            _unlockChoice(
+              id: 'card:$rank',
+              tileKey: ValueKey('unlock-card-$rank'),
+              unlocked: unlockedInversions.contains('card:$rank'),
+              lockedMessage: 'Complete ${_cardTrialName(rank)} trial',
+              lockedEmphasis: _cardTrialName(rank),
+              onUnlocked: () => _toggleEquipped('card:$rank'),
+              child: unlockedInversions.contains('card:$rank')
+                  ? TactileCardFace(value: rank, isJoker: rank == 'jkr', inverted: true)
+                  : const TactileLockedFace(),
+            ),
+        ];
+      case 'playmats':
+        columns = 3;
+        aspect = kTactileCardAspect;
+        tiles = [
+          for (var i = 0; i < GameVisuals.playmatRecolors.length; i++)
+            GestureDetector(
+              key: ValueKey('unlock-playmat-${i + 1}'),
+              onTap: () {
+                final asset = GameVisuals.playmatRecolors[i];
+                if (!unlockedPlaymats.contains(asset)) {
+                  _showPlaymatLocked(i);
+                  return;
+                }
+                _togglePlaymat(asset);
+              },
+              child: unlockedPlaymats.contains(GameVisuals.playmatRecolors[i])
+                  ? Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        TactilePlaymatPreview(asset: GameVisuals.playmatRecolors[i]),
+                        if (enabledPlaymats.contains(GameVisuals.playmatRecolors[i]))
+                          Positioned(
+                            top: 2,
+                            right: 2,
+                            child: DecoratedBox(
+                              decoration: const BoxDecoration(color: TactilePalette.cream, shape: BoxShape.circle),
+                              child: Icon(
+                                Icons.check_circle,
+                                key: ValueKey('unlock-playmat-on-${i + 1}'),
+                                color: TactilePalette.ink,
+                                size: 18,
+                              ),
+                            ),
+                          ),
+                      ],
+                    )
+                  : const TactileLockedFace(),
+            ),
+        ];
+      case 'mods':
+        columns = 5;
+        aspect = modAspect;
+        tiles = [
+          for (final modifier in TrialSpec.modifiers)
+            _unlockChoice(
+              id: 'mod:$modifier',
+              tileKey: ValueKey('unlock-mod-$modifier'),
+              unlocked: unlockedInversions.contains('mod:$modifier'),
+              lockedMessage: 'Complete ${_modTrialName(modifier)} trial',
+              lockedEmphasis: _modTrialName(modifier),
+              onUnlocked: () => _toggleEquipped('mod:$modifier'),
+              child: unlockedInversions.contains('mod:$modifier')
+                  ? TactileModifierFace(type: modifier, inverted: true)
+                  : TactileLockedFace(aspect: modAspect),
+            ),
+        ];
+      default:
+        columns = isMobile ? 3 : 5;
+        aspect = kTactileCardAspect;
+        tiles = [
+          for (final back in _cardbackUnlocks)
+            _unlockChoice(
+              id: 'back:${back.name}',
+              tileKey: ValueKey('unlock-cardback-${back.name.toLowerCase()}'),
+              unlocked: back.unlocked,
+              lockedMessage: 'Reach a ${back.requirement} to unlock.',
+              lockedEmphasis: back.requirement,
+              onUnlocked: () => _selectCardback(back.name),
+              child: back.unlocked
+                  ? TactileCardBack(asset: back.asset)
+                  : const TactileLockedFace(),
+            ),
+        ];
+    }
+    return GridView.count(
+      crossAxisCount: columns,
+      mainAxisSpacing: 8,
+      crossAxisSpacing: 8,
+      childAspectRatio: aspect,
+      children: tiles,
+    );
+  }
+
+  String _cardTrialName(String rank) =>
+      rank == 'a' ? 'Finish with 1 or 14' : 'Finish with ${cardLabel(rank, null)}';
+
+  String _modTrialName(String modifier) => 'Point with ${modifierLabel(modifier)}';
+
+  List<({String name, String asset, String requirement, bool unlocked})> get _cardbackUnlocks => [
+        for (final option in kCardbackOptions)
+          (
+            name: option.name,
+            asset: option.asset,
+            requirement: option.trialStreak != null
+                ? '${option.trialStreak} Trial winstreak'
+                : '${option.sharpStreak} winstreak',
+            unlocked: cardbackUnlocked(option.name),
+          ),
+      ];
+
+  Widget _unlockChoice({
+    required String id,
+    required Key tileKey,
+    required bool unlocked,
+    required String lockedMessage,
+    required String lockedEmphasis,
+    required VoidCallback onUnlocked,
+    required Widget child,
+  }) {
+    final equipped = unlocked && (id.startsWith('back:')
+        ? cardbackChoice == id.substring(5)
+        : id.startsWith('mod:')
+            ? equippedMod == id
+            : equippedCard == id);
+    return GestureDetector(
+      key: tileKey,
+      onTap: () {
+        if (!unlocked) {
+          final messenger = ScaffoldMessenger.of(context);
+          messenger.hideCurrentSnackBar();
+          messenger.showSnackBar(gameSnackBar(lockedMessage, emphasis: lockedEmphasis));
+          return;
+        }
+        onUnlocked();
+      },
+      child: Stack(
+        children: [
+          child,
+          if (equipped)
+            const Positioned(
+              top: 0,
+              right: 0,
+              child: Icon(Icons.check_circle, key: ValueKey('unlock-equipped'), color: TactilePalette.ink, size: 16),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTrialChip() {
+    final label = _trial?.label ?? '';
+    return TactilePanel(
+      key: const ValueKey('tactile-trial-chip'),
+      radius: 16,
+      depth: 5,
+      outline: 3,
+      color: _trialWasCompleted ? TactilePalette.trialCompleteFill : TactilePalette.cream,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 148),
+        child: Text(
+          label,
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontFamily: GameVisuals.fontFamily,
+            fontSize: 13,
+            height: 1.05,
+            fontWeight: FontWeight.w800,
+            color: TactilePalette.ink,
+          ),
+        ),
+      ),
+    );
+  }
+
   void _resetMultiplayerState() {
     quickMatchSubscription?.cancel();
     quickMatchSubscription = null;
@@ -2902,6 +4057,7 @@ void _checkAndUpdateHighScore() {
       multiplayerWinStreaks = {};
       multiplayerMatchWins = {};
       playerCardbackAssets = {};
+      playerEquippedCards = {};
       playerNames = {};
     });
   }
@@ -3035,13 +4191,16 @@ void _checkAndUpdateHighScore() {
     // Initialize audio context and players so they inherit the configured audio context
     _initAudioPlayers(); // Allow mixing with other audio (e.g., Spotify)
     _loadHighScore();
+    _loadUnlockedInversions();
     _loadTotalWins();
+    _loadTrialStats();
     _loadArcadeHighScore();
     _loadArcadePlayerNickname();
     // Ensure unlocked flags are loaded before loading choice, then ensure unlocked
     // After loading the saved cardback choice, set the AI opponent cardback
     // to match the player's selected cardback so the initial overlay shows
     // the same visual immediately.
+    _loadEnabledPlaymats();
     _loadUnlockedCardbacks().then((_) {
       _loadCardbackChoice().then((_) {
         _ensureCardbackUnlocked();
@@ -3125,6 +4284,7 @@ void _checkAndUpdateHighScore() {
     _scoreShakeController.dispose();
     _mulliganShakeController.dispose();
     turnTimer?.cancel();
+    _openingDealGate?.cancel();
     gameSubscription?.cancel();
     quickMatchSubscription?.cancel();
     roomCodeController.dispose();
@@ -3132,6 +4292,8 @@ void _checkAndUpdateHighScore() {
     _gameOverAudioPlayer.dispose();
     _tapAudioPlayer.dispose();
     _oppWinAudioPlayer.dispose();
+    if (InversionEquip.card == equippedCard) InversionEquip.card = null;
+    if (InversionEquip.mod == equippedMod) InversionEquip.mod = null;
     super.dispose();
   }
 
@@ -3142,7 +4304,7 @@ void _checkAndUpdateHighScore() {
         vertical: isMobile ? 1 : 2, // REDUCED: was 3/4, now 1/2
       ),
       decoration: BoxDecoration(
-        color: Colors.black.withOpacity(0.45),
+        color: GameVisuals.hudChipFill,
         borderRadius: BorderRadius.circular(10),
         boxShadow: [
           BoxShadow(
@@ -3152,45 +4314,64 @@ void _checkAndUpdateHighScore() {
           ),
         ],
         border: Border.all(
-          color: const Color.fromARGB(153, 64, 182, 255).withOpacity(0.5),
-          width: 1,
+          color: GameVisuals.hudChipBorder,
+          width: GameVisuals.hudChipBorderWidth,
         ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Icon(
+          Icon(
             Icons.hdr_strong,
-            color: Color.fromARGB(255, 64, 182, 255),
+            color: GameVisuals.hudAccent,
             size: 15,
           ),
           SizedBox(width: isMobile ? 3 : 5),
           Text(
             ':',
             style: TextStyle(
-              color: const Color.fromARGB(192, 64, 182, 255),
+              color: GameVisuals.hudTextDim,
               fontWeight: FontWeight.w500,
               fontSize: isMobile ? 9 : 11,
               letterSpacing: 0.7,
-              fontFamily: 'Balatro',
+              fontFamily: GameVisuals.fontFamily,
               height: 1.0,
             ),
           ),
           SizedBox(width: isMobile ? 5 : 7),
+          if (GameVisuals.isTactile)
+            TactileMenuField<int>(
+              key: const ValueKey('tactile-hud-difficulty'),
+              value: aiDifficulty,
+              items: const [
+                TactileMenuItem(1, 'Dull'),
+                TactileMenuItem(2, 'Keen'),
+                TactileMenuItem(3, 'Sharp'),
+              ],
+              onSelected: (value) => setState(() => aiDifficulty = value),
+              bareStyle: TextStyle(
+                color: GameVisuals.hudText,
+                fontWeight: FontWeight.w500,
+                fontSize: 11,
+                fontFamily: GameVisuals.fontFamily,
+                height: 1.0,
+              ),
+            )
+          else
           DropdownButton<int>(
   value: aiDifficulty,
-  dropdownColor: Colors.black87,
-  style: const TextStyle(
-    color: Color.fromARGB(201, 64, 182, 255),
+  dropdownColor: GameVisuals.hudDropdownFill,
+  style: TextStyle(
+    color: GameVisuals.hudText,
     fontWeight: FontWeight.w500,
     fontSize: 11,
-    fontFamily: 'Balatro',
+    fontFamily: GameVisuals.fontFamily,
     height: 1.0,
   ),
   underline: SizedBox.shrink(),
-  icon: const Icon(
+  icon: Icon(
     Icons.arrow_drop_down,
-    color: Color.fromARGB(255, 64, 182, 255),
+    color: GameVisuals.hudAccent,
     size: 15,
   ),
   isDense: true,
@@ -3201,21 +4382,21 @@ void _checkAndUpdateHighScore() {
       value: 1,
       child: Text(
         'Dull',
-        style: TextStyle(fontFamily: 'Balatro'),
+        style: TextStyle(fontFamily: GameVisuals.fontFamily),
       ),
     ),
     DropdownMenuItem(
       value: 2,
       child: Text(
         'Keen',
-        style: TextStyle(fontFamily: 'Balatro'),
+        style: TextStyle(fontFamily: GameVisuals.fontFamily),
       ),
     ),
     DropdownMenuItem(
       value: 3,
       child: Text(
         'Sharp',
-        style: TextStyle(fontFamily: 'Balatro'),
+        style: TextStyle(fontFamily: GameVisuals.fontFamily),
       ),
     ),
   ],
@@ -3230,37 +4411,129 @@ void _checkAndUpdateHighScore() {
     );
   }
 
+  // Home "How to Play" link. Classic shows it under the buttons; Tactile pins it
+  // to the bottom of the screen like the mock.
+  Widget _buildHowToPlayLink() {
+    return GestureDetector(
+  onTap: () {
+    setState(() {
+      showRules = !showRules;
+    });
+  },
+  child: Container(
+    padding: const EdgeInsets.symmetric(
+      horizontal: 16,
+      vertical: 8,
+    ),
+    child: Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (!GameVisuals.isTactile) SizedBox(width: 28),
+        Text(
+          'How to Play',
+          style: TextStyle(
+            color: GameVisuals.isTactile
+                ? TactilePalette.cream
+                : const Color.fromARGB(
+                192, 242, 244, 255),
+            shadows: GameVisuals.isTactile ? TactilePalette.outline(1.5) : null,
+            fontFamily: GameVisuals.fontFamily,
+            fontSize: GameVisuals.isTactile ? 16 : 14,
+            fontWeight: FontWeight.w500,
+            decoration: TextDecoration.underline,
+            decorationColor: GameVisuals.isTactile
+                ? TactilePalette.cream
+                : const Color.fromARGB(180, 175, 182, 223)
+                    .withOpacity(0.8),
+          ),
+        ),
+        if (!GameVisuals.isTactile) const SizedBox(width: 8),
+        if (!GameVisuals.isTactile) Icon(
+          showRules
+              ? Icons.expand_less
+              : Icons.expand_more,
+          color: Color.fromARGB(182, 77, 104, 255),
+          size: 20,
+        ),
+      ],
+    ),
+  ),
+);
+  }
+
+  // The expandable rules list opened by the How to Play link.
+  Widget _buildRulesPanel({required bool isMobile}) {
+    return AnimatedContainer(
+  duration: const Duration(milliseconds: 300),
+  curve: Curves.easeInOut,
+  height: showRules ? null : 0,
+  child: showRules
+      ? Container(
+          constraints: BoxConstraints(
+            maxWidth: isMobile ? 300 : 400,
+          ),
+          padding: const EdgeInsets.all(16),
+          margin: const EdgeInsets.symmetric(
+              horizontal: 20),
+          decoration: BoxDecoration(
+            color: GameVisuals.isTactile
+                ? TactilePalette.ink.withValues(alpha: 0.92)
+                : Colors.black.withOpacity(0.3),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: GameVisuals.isTactile
+                  ? TactilePalette.ink
+                  : const Color.fromARGB(
+                      255, 87, 111, 251)
+                  .withOpacity(0.3),
+              width: GameVisuals.isTactile ? 3 : 1,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment:
+                CrossAxisAlignment.start,
+            children: [
+                _buildRuleItem(
+                  'Take turns playing card(s)'),
+                const SizedBox(height: 12),
+                _buildRuleItem(
+                  'Try to double or halve the last played card'),
+                const SizedBox(height: 12),
+                _buildRuleItem(
+                  '+ or - cards for strategic plays'),
+                const SizedBox(height: 12),
+                _buildRuleItemWithAction('Play Tutorial', () {
+                  setState(() => showInitialOverlay = false);
+                  _initializeTutorial();
+                }),
+                const SizedBox(height: 12),
+            ],
+          ),
+        )
+      : const SizedBox.shrink(),
+);
+  }
+
   Widget buildWinStreak({required bool isMobile}) {
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
         Icon(
           Icons.content_cut_sharp,
-          color: Color.fromARGB(255, 0, 255, 183),
+          color: GameVisuals.streakIconColor,
           size: 18,
-          shadows: [
-            Shadow(
-              color: Colors.black.withOpacity(0.6),
-              blurRadius: 4,
-              offset: Offset(1, 1),
-            ),
-          ],
+          shadows: GameVisuals.hudTextShadows,
         ),
         SizedBox(width: isMobile ? 4 : 6),
         Text(
-          ': $winStreak',
+          ': ${gameMode == 'trials' ? trialsStreak : winStreak}',
           style: TextStyle(
-            fontFamily: 'Balatro',
-            color: const Color.fromARGB(255, 58, 255, 196),
+            fontFamily: GameVisuals.fontFamily,
+            color: GameVisuals.streakColor,
             fontWeight: FontWeight.bold,
             fontSize: isMobile ? 16 : 18,
-            shadows: [
-              Shadow(
-                color: Colors.black.withOpacity(0.6),
-                blurRadius: 4,
-                offset: Offset(1, 1),
-              ),
-            ],
+            shadows: GameVisuals.hudTextShadows,
           ),
         ),
       ],
@@ -3273,31 +4546,19 @@ Widget buildHighScore({required bool isMobile}) {
     children: [
       Icon(
         Icons.cut_sharp,
-        color: Color.fromARGB(255, 0, 195, 255),
+        color: GameVisuals.highScoreColor,
         size: 18,
-        shadows: [
-          Shadow(
-            color: Colors.black.withOpacity(0.6),
-            blurRadius: 4,
-            offset: Offset(1, 1),
-          ),
-        ],
+        shadows: GameVisuals.hudTextShadows,
       ),
       SizedBox(width: isMobile ? 4 : 6),
       Text(
         ': $highScore',
         style: TextStyle(
-          fontFamily: 'Balatro',
-          color: Color.fromARGB(255, 0, 195, 255),
+          fontFamily: GameVisuals.fontFamily,
+          color: GameVisuals.highScoreColor,
           fontWeight: FontWeight.bold,
           fontSize: isMobile ? 16 : 18,
-          shadows: [
-            Shadow(
-              color: Colors.black.withOpacity(0.6),
-              blurRadius: 4,
-              offset: Offset(1, 1),
-            ),
-          ],
+          shadows: GameVisuals.hudTextShadows,
         ),
       ),
     ],
@@ -3314,7 +4575,7 @@ Widget buildHighScore({required bool isMobile}) {
         _shufflingCardIndex = 0; // Shake all cards in hand during mulligan
 
         // Mark mulligan as used
-        playerModifiers['mulligan'] = true;
+        _markModifierUsed('mulligan');
 
         // Put current hand back into draw pile
         playerDrawPile.addAll(playerHand);
@@ -3425,7 +4686,7 @@ Widget buildHighScore({required bool isMobile}) {
 
       setState(() {
         // Mark draw1 as used
-        playerModifiers['draw1'] = true;
+        _markModifierUsed('draw1');
 
         // Draw 1 extra card if available
         if (playerDrawPile.isNotEmpty) {
@@ -3485,10 +4746,11 @@ Widget buildHighScore({required bool isMobile}) {
 
       setState(() {
         // Mark rewind as used
-        playerModifiers['rewind'] = true;
+        _markModifierUsed('rewind');
 
         // Remove the last card from field
         field.removeLast();
+        if (fieldPlayedByPlayer.isNotEmpty) fieldPlayedByPlayer.removeLast();
 
         // Remove the corresponding ace value from history
         if (fieldAceValueHistory.isNotEmpty) {
@@ -3691,6 +4953,8 @@ void _handleSwipeUpModifier(String modifierType) async {
 
   void _initializeTutorial({bool showSkipButton = true}) {
     turnTimer?.cancel();
+    _openingDealGate?.cancel();
+    _openingDealGate = null;
     setState(() {
       isTutorialActive = true;
       currentTutorialStep = 0;
@@ -3706,6 +4970,12 @@ void _handleSwipeUpModifier(String modifierType) async {
       activePlayerModifier = null;
       showModifierSelection = false;
       _tutorialTapSequence = 0;
+      _swipingCardIndex = null;
+      _swipeTiltAmount = 0.0;
+      activityLog.clear();
+      _firstCardPlayed = false;
+      field = [];
+      fieldPlayedByPlayer = [];
       _playerCardKeys.clear();
       for (int i = 0; i < 5; i++) {
         _playerCardKeys.add(GlobalKey());
@@ -3730,11 +5000,21 @@ void _handleSwipeUpModifier(String modifierType) async {
     final newPrizeCount = step.expectedPrizeCount;
     final prizeWonThisStep = previousPrizeCount > newPrizeCount && step.stepNumber == 9;
     setState(() {
+      _tutorialStepTransitioning = false;
+      _swipingCardIndex = null;
+      _swipeTiltAmount = 0.0;
       playerHand = List.from(step.playerHandOverride);
       while (_playerCardKeys.length < playerHand.length) {
         _playerCardKeys.add(GlobalKey());
       }
-      field = List.from(step.fieldStateOverride);
+      field = List<String>.from(step.fieldStateOverride);
+      // Must be growable: tutorial swipes append the just-played card with .add.
+      fieldPlayedByPlayer = List<bool>.filled(field.length, false, growable: true);
+      // Match-log visibility follows the field, same as a normal game.
+      if (field.isEmpty) {
+        activityLog.clear();
+        _firstCardPlayed = false;
+      }
       playerPrizeCards = List.generate(step.expectedPrizeCount, (_) => 'prize');
       _tutorialTapSequence = 0;
       selectedIndices.clear();
@@ -3747,9 +5027,9 @@ void _handleSwipeUpModifier(String modifierType) async {
 
   void _advanceTutorialStep() {
     if (!isTutorialActive) return;
-    _tutorialStepTransitioning = false;
     currentTutorialStep++;
     if (currentTutorialStep >= tutorialSteps.length) {
+      _tutorialStepTransitioning = false;
       _completeTutorial();
       return;
     }
@@ -3800,6 +5080,7 @@ void _handleSwipeUpModifier(String modifierType) async {
         playerHand.removeAt(idx);
       }
       field.add(fieldCard);
+      fieldPlayedByPlayer.add(true);
       selectedIndices.clear();
       selectedOps.clear();
       activityLog.add('You played $fieldCard');
@@ -3821,17 +5102,23 @@ void _handleSwipeUpModifier(String modifierType) async {
   }
 
   void _performTutorialSwipeUp(int index) {
+    if (index < 0 || index >= playerHand.length) return;
     final cardToPlay = playerHand[index];
     HapticFeedback.mediumImpact();
     playCardSound();
     setState(() {
       playerHand.removeAt(index);
       field.add(cardToPlay);
+      fieldPlayedByPlayer.add(true);
       activityLog.add('You played $cardToPlay');
       activityLogColor = Colors.greenAccent;
+      _firstCardPlayed = true;
       _tutorialStepTransitioning = true;
+      _swipingCardIndex = null;
+      _swipeTiltAmount = 0.0;
     });
     final step = tutorialSteps[currentTutorialStep];
+    final epoch = currentTutorialStep;
     if (step.requiredAction == RequiredAction.swipeUpCard10) {
       final int prizeCountBefore = playerPrizeCards.length;
       setState(() {
@@ -3844,7 +5131,10 @@ void _handleSwipeUpModifier(String modifierType) async {
       });
     }
     Future.delayed(const Duration(milliseconds: 950), () {
-      if (mounted && isTutorialActive) _advanceTutorialStep();
+      if (!mounted || !isTutorialActive) return;
+      // Only advance if we are still on the step that started this swipe.
+      if (currentTutorialStep != epoch) return;
+      _advanceTutorialStep();
     });
   }
 
@@ -4005,14 +5295,18 @@ void _handleSwipeUpModifier(String modifierType) async {
 
   // Show nickname entry dialog, returns entered nickname or null if cancelled
   Future<String?> _showNicknameEntryDialog({required String initialNickname, required bool isEditing}) async {
+    Widget builder(BuildContext context) => _NicknameEntryDialog(
+          initialNickname: initialNickname,
+          isEditing: isEditing,
+          isMobile: MediaQuery.of(context).size.width < 600,
+        );
+    if (GameVisuals.isTactile) {
+      return showTactileDialog<String>(context: context, builder: builder);
+    }
     return showDialog<String>(
       context: context,
       barrierDismissible: false,
-      builder: (context) => _NicknameEntryDialog(
-        initialNickname: initialNickname,
-        isEditing: isEditing,
-        isMobile: MediaQuery.of(context).size.width < 600,
-      ),
+      builder: builder,
     );
   }
 
@@ -4032,6 +5326,7 @@ void _handleSwipeUpModifier(String modifierType) async {
         arcadeHighestStreak = consecutivePlayerWins;
       }
     });
+    if (arcadeScore >= 5000) _unlockPlaymatsIfNeeded();
   }
 
   // Adjust arcade timer based on who won the round
@@ -4079,19 +5374,57 @@ void _handleSwipeUpModifier(String modifierType) async {
     _floatingTextController.forward(from: 0.0);
   }
 
-  void _showCardbackLockedSnackBar(String message) {
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(message, style: const TextStyle(fontFamily: 'Balatro')),
-          behavior: SnackBarBehavior.floating,
-          backgroundColor: Colors.black87,
-          margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-          elevation: 6,
-          duration: const Duration(seconds: 2),
-        ),
-      );
+  /// Applies a cardback pick (shared by the Classic dropdown and the Tactile menu).
+  Future<void> _selectCardback(String v) async {
+    final option = cardbackForName(v);
+    if (!cardbackUnlocked(option.name)) {
+      final requirement = option.trialStreak != null
+          ? '${option.trialStreak} Trial winstreak'
+          : '${option.sharpStreak} winstreak';
+      _showCardbackLockedSnackBar('Reach a $requirement to unlock.');
+      return;
     }
+    setState(() {
+      cardbackChoice = option.name;
+      selectedCardback = option.asset;
+      CardWidget.defaultCardBackAsset = option.asset;
+    });
+    await _saveCardbackChoice();
+  }
+
+  /// Tactile hides the in-match activity log box (the "You played: ..." dialogue
+  /// box beside the field) until the first card has been played by either side.
+  /// A new game clears the field and the log together, which re-arms it. The
+  /// tutorial uses the same rule so an empty dialogue box does not appear before
+  /// the first play.
+  bool _firstCardPlayed = false;
+  bool _logBoxVisible() {
+    if (field.isNotEmpty) {
+      _firstCardPlayed = true;
+    } else if (activityLog.isEmpty) {
+      _firstCardPlayed = false;
+    }
+    return !GameVisuals.isTactile || _firstCardPlayed;
+  }
+
+  /// Error toast: a coral-badged cream pill in Tactile, the original red bar in Classic.
+  SnackBar _errorSnackBar(String message) {
+    if (GameVisuals.isTactile) {
+      return gameSnackBar(message, error: true, duration: const Duration(seconds: 4));
+    }
+    return SnackBar(
+      content: Text(message, style: const TextStyle(fontFamily: GameVisuals.fontFamily)),
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: Colors.red[800],
+    );
+  }
+
+  void _showCardbackLockedSnackBar(String message) {
+    if (!mounted) return;
+    final streak = RegExp(r'\d+ Trial winstreak|\d+ winstreak').firstMatch(message)?.group(0);
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(gameSnackBar(message, emphasis: streak));
   }
 
   // Check and save arcade high score
@@ -4110,6 +5443,7 @@ void _handleSwipeUpModifier(String modifierType) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       arcadeHighScore = prefs.getInt('arcadeHighScore') ?? 0;
+      _unlockPlaymatsIfNeeded();
     } catch (e) {}
   }
 
@@ -4143,13 +5477,7 @@ void _handleSwipeUpModifier(String modifierType) async {
       return true;
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Failed to submit score: $e', style: const TextStyle(fontFamily: 'Balatro')),
-            behavior: SnackBarBehavior.floating,
-            backgroundColor: Colors.red[800],
-          ),
-        );
+        ScaffoldMessenger.of(context).showSnackBar(_errorSnackBar('Failed to submit score: $e'));
       }
       return false;
     }
@@ -4176,13 +5504,11 @@ void _handleSwipeUpModifier(String modifierType) async {
       return entries;
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Failed to load leaderboard: $e', style: const TextStyle(fontFamily: 'Balatro')),
-            behavior: SnackBarBehavior.floating,
-            backgroundColor: Colors.red[800],
-          ),
-        );
+        final msg = 'Failed to load leaderboard: $e';
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(_errorSnackBar(msg));
+        });
       }
       return [];
     }
@@ -4205,13 +5531,7 @@ void _handleSwipeUpModifier(String modifierType) async {
       return true;
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Failed to update nickname: $e', style: const TextStyle(fontFamily: 'Balatro')),
-            behavior: SnackBarBehavior.floating,
-            backgroundColor: Colors.red[800],
-          ),
-        );
+        ScaffoldMessenger.of(context).showSnackBar(_errorSnackBar('Failed to update nickname: $e'));
       }
       return false;
     }
@@ -4318,6 +5638,8 @@ void _handleSwipeUpModifier(String modifierType) async {
   // Setup game specifically for arcade mode (no prize cards)
   void _setupArcadeGame() {
     try {
+      _tactileSetupCount++;
+      _invalidateOpponentTurns();
       // Reset general game state
       _resetGameState();
       
@@ -4359,24 +5681,88 @@ void _handleSwipeUpModifier(String modifierType) async {
       showModifierSelection = false;
 
       field = [];
+      fieldPlayedByPlayer = [];
       fieldAceValue = null;
       fieldAceValueHistory = [];
       activityLog = [];
 
-      setState(() {
-        currentBackgroundIndex = (currentBackgroundIndex + 1) % backgrounds.length;
-      });
+      setState(_advancePlaymat);
     } catch (e) {
       print('Error setting up arcade game: $e');
     }
   }
 
+  // ---- Tactile opening deal ----
+  final GlobalKey _tactileDeckKey = GlobalKey(debugLabel: 'tactileDeck');
+  int _tactileSetupCount = 0;
+  String _tactileDealId = '';
+  Duration _tactileDealStamp = Duration.zero;
+
+  /// Cards dealt in the current game, as laid out on the board.
+  int _tactileDealCount() =>
+      (gameMode == 'arcade' ? 0 : opponentPrizeCards.length + playerPrizeCards.length) +
+      opponentHand.length +
+      playerHand.length;
+
+  /// Milliseconds into the current game's opening deal, or null when the deal
+  /// does not apply (Classic theme, tutorial, or the Play overlay is up). The
+  /// clock starts on the first frame a new game is shown.
+  int? _tactileDealElapsedMs() {
+    if (!GameVisuals.isTactile || isTutorialActive || showInitialOverlay) return null;
+    final id = '$_gameSessionId:$_tactileSetupCount';
+    final now = SchedulerBinding.instance.currentSystemFrameTimeStamp;
+    if (_tactileDealId != id) {
+      _tactileDealId = id;
+      _tactileDealStamp = now;
+    }
+    return (now - _tactileDealStamp).inMilliseconds;
+  }
+
+  /// Wraps one board card in the deal flight. [group] is op (opponent prize),
+  /// mp (my prize), oh (opponent hand) or h (my hand), dealt in that order.
+  Widget _dealCard({
+    required String group,
+    required int index,
+    required double cardWidth,
+    required Widget child,
+    double tilt = 0,
+    Widget? back,
+  }) {
+    final elapsed = _tactileDealElapsedMs();
+    if (elapsed == null) return child;
+    final nOp = gameMode == 'arcade' ? 0 : opponentPrizeCards.length;
+    final nMp = gameMode == 'arcade' ? 0 : playerPrizeCards.length;
+    final nOh = opponentHand.length;
+    final order = switch (group) {
+      'op' => index,
+      'mp' => nOp + index,
+      'oh' => nOp + nMp + index,
+      _ => nOp + nMp + nOh + index,
+    };
+    return TactileDealIn(
+      key: ValueKey('tdeal_${_tactileDealId}_${group}_$index'),
+      order: order,
+      count: _tactileDealCount(),
+      kind: group == 'h' ? TactileDealKind.hand : TactileDealKind.faceDown,
+      cardWidth: cardWidth,
+      deckWidth: _tactileDeckWidth,
+      deckKey: _tactileDeckKey,
+      startElapsedMs: elapsed,
+      tiltDegrees: tilt,
+      back: back,
+      child: child,
+    );
+  }
+
+  double get _tactileDeckWidth => 44;
+
   void _setupGame({bool rotateBackground = true}) {
+    _tactileSetupCount++;
+    _invalidateOpponentTurns();
     // Rotate to next background and increment game session for animations
     if (rotateBackground) {
       setState(() {
-        currentBackgroundIndex =
-            (currentBackgroundIndex + 1) % backgrounds.length;
+        _advancePlaymat();
         _gameSessionId++; // Trigger prize card entrance animation
       });
     }
@@ -4392,19 +5778,19 @@ void _handleSwipeUpModifier(String modifierType) async {
 
       playerHand = playerDeck.sublist(3, 5);
       opponentHand = opponentDeck.sublist(3, 5);
-      opponentActualHand = gameMode == 'ai' ? List.from(opponentHand) : [];
+      opponentActualHand = _againstAi ? List.from(opponentHand) : [];
 
       playerDrawPile = playerDeck.sublist(5);
       opponentDrawPile = opponentDeck.sublist(5);
       opponentActualDrawPile =
-          gameMode == 'ai' ? List.from(opponentDrawPile) : [];
+          _againstAi ? List.from(opponentDrawPile) : [];
 
       // Configure AI opponent cardback for Sharp difficulty.
       // Default the AI's cardback to the player's chosen cardback until
       // the player has achieved 2 consecutive wins. After 2 consecutive
       // wins, the next (third) match will show the overridden cardback
       // based on projected streak thresholds.
-      if (gameMode == 'ai' && aiDifficulty == 3) {
+      if (_againstAi && aiDifficulty == 3) {
         if (winStreak < 2) {
           // Keep AI visually matching the player for early/familiar matches
           aiOpponentCardbackAsset = CardWidget.defaultCardBackAsset;
@@ -4460,6 +5846,7 @@ void _handleSwipeUpModifier(String modifierType) async {
       showModifierSelection = false;
 
       _resetGameState();
+      _applyTrialSetup();
       isPlayerTurn = true;
       message = "Your turn!";
 
@@ -4467,7 +5854,13 @@ void _handleSwipeUpModifier(String modifierType) async {
 
       if (!showInitialOverlay) {
         turnTimer?.cancel();
-        startTimer();
+        if (isPlayerTurn) {
+          startTimer();
+        } else if (_againstAi || gameMode == 'arcade') {
+          // AI leads only after the opening deal has finished dealing.
+          message = "Opponent's turn!";
+          _scheduleOpponentTurn();
+        }
       }
     } catch (e) {
     }
@@ -4634,7 +6027,7 @@ void _handleSwipeUpModifier(String modifierType) async {
       lastVal = cardValue(lastFieldCard);
     }
 
-    return (result == lastVal * 2) || (result == lastVal / 2);
+    return _reachesFieldTarget(result, lastVal);
   }
 
   Map<String, double> _calculateRemainingCardProbabilities() {
@@ -4760,24 +6153,45 @@ void _handleSwipeUpModifier(String modifierType) async {
     // ADDED: Stop any currently playing sounds before game over sound
     _audioPlayer.stop();
 
+    final trialComplete = gameMode != 'trials' || _trialObjectiveMet();
     setState(() {
-      message = "You win!";
+      message = trialComplete ? "You win!" : "Trial missed";
       isPlayerTurn = false;
       gameOver = true;
-      winner = 'player';
+      winner = trialComplete ? 'player' : 'miss';
       // Update win streak only for single-player (AI) mode on Sharp difficulty.
       // Multiplayer win streaks are tracked via Firebase and should NOT
       // affect the global high score or unlocks.
       // Win streaks and cardback unlocks are ONLY for Sharp difficulty (aiDifficulty == 3)
-      if (gameMode != 'human' && aiDifficulty == 3) {
+      if (gameMode == 'trials') {
+        trialsStreak = trialComplete ? trialsStreak + 1 : 0;
+        if (trialComplete) {
+          _rememberTrialUnlock();
+          trialWins += 1;
+          if (trialsStreak > trialBestStreak) {
+            trialBestStreak = trialsStreak;
+          }
+        }
+      } else if (gameMode == 'human') {
+        multiplayerWins += 1;
+      } else if (gameMode != 'human' && aiDifficulty == 3) {
         winStreak += 1;
         _checkAndUpdateHighScore();
         totalWins += 1;
         _saveTotalWins(totalWins);
+        // Perfect: the opponent never scored, so they still hold 3 prizes.
+        perfectSharpStreak = opponentPrizeCards.length == 3 ? perfectSharpStreak + 1 : 0;
       }
       clearSelections();
     });
     turnTimer?.cancel();
+    if (gameMode == 'trials' && trialComplete) {
+      _unlockTrialCardbacks();
+      _saveTrialWins(trialWins);
+      _saveTrialBestStreak(trialBestStreak);
+    }
+    _savePlaymatProgress();
+    _unlockPlaymatsIfNeeded();
 
     // Sync game over state to Firebase
     if (gameMode == 'human') {
@@ -4785,7 +6199,11 @@ void _handleSwipeUpModifier(String modifierType) async {
     }
 
     Future.delayed(const Duration(milliseconds: 100), () {
-      playGameWinSound();
+      if (trialComplete) {
+        playGameWinSound();
+      } else {
+        playGameLossSound();
+      }
     });
   } else if (opponentPrizeCards.isEmpty) {
     HapticFeedback.mediumImpact();
@@ -4796,10 +6214,18 @@ void _handleSwipeUpModifier(String modifierType) async {
       winner = 'opponent';
       // FIX: In multiplayer, opponent winning should still increment their streak
       // which is tracked in Firebase. Reset local streak since we lost.
-      winStreak = 0;
+      if (gameMode == 'trials') {
+        trialsStreak = 0;
+      } else {
+        winStreak = 0;
+        if (gameMode != 'human' && aiDifficulty == 3) perfectSharpStreak = 0;
+      }
       clearSelections();
     });
     turnTimer?.cancel();
+    if (gameMode != 'human' && gameMode != 'trials' && aiDifficulty == 3) {
+      _savePlaymatProgress();
+    }
 
     // Sync game over state to Firebase
     if (gameMode == 'human') {
@@ -4954,33 +6380,39 @@ Future<void> playOpponentPrizeCardSound() async {
     }
   }
 
-  void startTimer() {
-    // Don't start timer if we're on the initial overlay (user exited to menu)
-    if (showInitialOverlay) return;
-    
-    turnTimer?.cancel();
+  /// Time left in the opening deal, or 0 once the cards have landed.
+  /// The deal clock is the same one the card flight uses, so the turn timer
+  /// starts as the last card arrives.
+  int _openingDealHoldMs() {
+    if (!GameVisuals.isTactile || isTutorialActive || showInitialOverlay) return 0;
+    final count = _tactileDealCount();
+    // Cards are not on the board yet (a rematch clears them, then deals).
+    // Wait for the layout that actually plays the deal instead of ticking now.
+    if (count <= 0) return -1;
+    final elapsed = _tactileDealElapsedMs();
+    if (elapsed == null) return 0;
+    final left = TactileDealTiming.totalMs(count) - elapsed;
+    return left > 32 ? left : 0;
+  }
 
-    // Arcade mode - don't reset timer, just continue from current value
-    if (gameMode == 'arcade') {
-      // Timer already set, just start the countdown
-      setState(() {});
-      
-      turnTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-        if (!mounted) return;
-        setState(() {
-          timerSeconds--;
-          arcadeSurvivalTime++; // Track survival time
-        });
-        if (timerSeconds <= 0) {
-          turnTimer?.cancel();
-          if (!gameOver) {
-            _handleArcadeGameOver();
-          }
-        }
-      });
+  /// True while the tactile opening deal is still on screen (no 32ms early-out).
+  /// Used so the AI cannot lead under the shuffling deck.
+  bool _openingDealInProgress() {
+    if (!GameVisuals.isTactile || isTutorialActive || showInitialOverlay) return false;
+    final count = _tactileDealCount();
+    if (count <= 0) return true;
+    final elapsed = _tactileDealElapsedMs();
+    if (elapsed == null) return false;
+    return elapsed < TactileDealTiming.totalMs(count);
+  }
+
+  void _assignTurnSeconds() {
+    if (gameMode == 'trials' && _trial != null) {
+      // Countdown trials keep a shared budget; setup seeds it once and plays only pause it.
+      if (usesSharedTrialClock(_trial!.kind)) return;
+      timerSeconds = trialClockSeconds(_trial!.kind);
       return;
     }
-
     int baseTime;
     if (aiDifficulty == 1) {
       baseTime = 10;
@@ -5000,7 +6432,95 @@ Future<void> playOpponentPrizeCardSound() async {
     } else {
       timerSeconds = baseTime;
     }
+  }
 
+  void _holdTimerForOpeningDeal(int holdMs) {
+    _openingDealGate?.cancel();
+    _openingDealGate = Timer(Duration(milliseconds: holdMs), () {
+      _openingDealGate = null;
+      if (!mounted || showInitialOverlay || isSearchingForGame || gameOver || _trialsBriefing) return;
+      if (gameMode != 'arcade' && !isPlayerTurn) return;
+      startTimer();
+    });
+  }
+
+  void _invalidateOpponentTurns() {
+    _opponentTurnEpoch++;
+    _isOpponentTurnRunning = false;
+  }
+
+  @visibleForTesting
+  int get debugOpponentTurnEpoch => _opponentTurnEpoch;
+
+  /// Schedules the AI after [delay], skipping stale calls from a prior deal.
+  void _scheduleOpponentTurn([Duration delay = Duration.zero]) {
+    final epoch = _opponentTurnEpoch;
+    Future.delayed(delay, () {
+      if (!mounted || epoch != _opponentTurnEpoch || gameOver || showInitialOverlay) return;
+      if (isTutorialActive) return;
+      if (!_againstAi && gameMode != 'arcade') return;
+      opponentTurn();
+    });
+  }
+
+  void startTimer() {
+    // Don't start the clock on the home screen, during the tutorial, or while a quick-play search is still open.
+    if (showInitialOverlay || isSearchingForGame || _trialsBriefing || gameOver || isTutorialActive) return;
+
+    final holdMs = _openingDealHoldMs();
+    if (holdMs < 0) {
+      turnTimer?.cancel();
+      return;
+    }
+    if (holdMs > 0) {
+      turnTimer?.cancel();
+      if (gameMode != 'arcade' && !(gameMode == 'trials' && usesSharedTrialClock(_trial?.kind))) {
+        _assignTurnSeconds();
+        if (mounted) setState(() {});
+      }
+      _holdTimerForOpeningDeal(holdMs);
+      return;
+    }
+    _openingDealGate?.cancel();
+    _openingDealGate = null;
+
+    turnTimer?.cancel();
+
+    final sharedTrialClock = gameMode == 'trials' && usesSharedTrialClock(_trial?.kind);
+
+    // Arcade / countdown trials — don't reset; continue from the remaining budget.
+    if (gameMode == 'arcade' || sharedTrialClock) {
+      if (sharedTrialClock && timerSeconds <= 0) {
+        if (isPlayerTurn && !gameOver) {
+          handlePlayerTimeout();
+        }
+        return;
+      }
+      setState(() {});
+
+      turnTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+        if (!mounted) return;
+        setState(() {
+          timerSeconds--;
+          if (gameMode == 'arcade') {
+            arcadeSurvivalTime++; // Track survival time
+          }
+        });
+        if (timerSeconds <= 0) {
+          turnTimer?.cancel();
+          if (gameMode == 'arcade') {
+            if (!gameOver) {
+              _handleArcadeGameOver();
+            }
+          } else if (isPlayerTurn && !gameOver) {
+            handlePlayerTimeout();
+          }
+        }
+      });
+      return;
+    }
+
+    _assignTurnSeconds();
     setState(() {});
 
     turnTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
@@ -5019,7 +6539,7 @@ Future<void> playOpponentPrizeCardSound() async {
 
   void handlePlayerTimeout() {
     // Don't handle timeout if we're on the initial overlay (user exited to menu)
-    if (showInitialOverlay || gameOver) return;
+    if (showInitialOverlay || gameOver || isTutorialActive) return;
     
     setState(() {
       message = "Time's up!";
@@ -5071,7 +6591,7 @@ Future<void> playOpponentPrizeCardSound() async {
           _updateFirebaseGameState();
         }
       });
-    } else if (!gameOver && gameMode == 'ai') {
+    } else if (!gameOver && _againstAi) {
       // AI mode - opponent (AI) gets a prize card when human times out
       setState(() {
         activityLog.add('You timed out!');
@@ -5088,7 +6608,9 @@ Future<void> playOpponentPrizeCardSound() async {
       }
       isPlayerTurn = false;
       turnTimer?.cancel();
-      Future.delayed(const Duration(seconds: 1), opponentTurn);
+      if (!gameOver) {
+        _scheduleOpponentTurn(const Duration(seconds: 1));
+      }
     }
   }
 
@@ -5223,7 +6745,7 @@ Future<void> playOpponentPrizeCardSound() async {
   void handleOpponentTimeout() {
     // This method should only be called in AI mode
     // In multiplayer, opponent timeout is handled via Firebase sync
-    if (gameMode != 'ai') return;
+    if (!_againstAi) return;
 
     setState(() {
       message = "Opponent ran out of time!";
@@ -5238,6 +6760,18 @@ Future<void> playOpponentPrizeCardSound() async {
     startTimer();
   }
 
+  int? get _trialLockedAce =>
+      gameMode == 'trials' && _trial != null ? lockedAceValue(_trial!.kind) : null;
+
+  String _handCardFace(String card, int index) {
+    if (card != 'a') return card;
+    final locked = _trialLockedAce;
+    if (locked != null) return '$locked';
+    final chosen = _aceValueFromHandSwipe[index];
+    if (chosen != null) return '$chosen';
+    return card;
+  }
+
   Future<List<int>> promptForAceValues(List<String> playedCards, List<int> playedIndices) async {
     List<int> aceOverrides = [];
 
@@ -5245,6 +6779,11 @@ Future<void> playOpponentPrizeCardSound() async {
       final card = playedCards[i];
       final handIndex = i < playedIndices.length ? playedIndices[i] : -1;
       if (card == 'a') {
+        final lockedAce = gameMode == 'trials' && _trial != null ? lockedAceValue(_trial!.kind) : null;
+        if (lockedAce != null) {
+          aceOverrides.add(lockedAce);
+          continue;
+        }
         if (handIndex >= 0 && _aceValueFromHandSwipe.containsKey(handIndex)) {
           aceOverrides.add(_aceValueFromHandSwipe[handIndex]!);
           continue;
@@ -5253,7 +6792,19 @@ Future<void> playOpponentPrizeCardSound() async {
           _aceDialogOpen = true;
         });
 
-        int? aceValue = await showDialog<int>(
+        int? aceValue = await (GameVisuals.isTactile
+            ? showTactileDialog<int>(
+                context: context,
+                builder: (dialogContext) => TactileAceDialog(
+                  onPick: (value) {
+                    setState(() {
+                      _aceDialogOpen = false;
+                    });
+                    Navigator.of(dialogContext).pop(value);
+                  },
+                ),
+              )
+            : showDialog<int>(
           context: context,
           barrierDismissible: false, // Prevent dismissing by tapping outside
           builder: (context) => AlertDialog(
@@ -5273,13 +6824,13 @@ Future<void> playOpponentPrizeCardSound() async {
                 fontWeight: FontWeight.bold,
                 fontSize: 18,
                 letterSpacing: 1.1,
-                fontFamily: 'Balatro',
+                fontFamily: GameVisuals.fontFamily,
               ),
             ),
             content: const Text(
               '1 or 14?',
               textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.white70, fontSize: 15, fontFamily: 'Balatro'),
+              style: TextStyle(color: Colors.white70, fontSize: 15, fontFamily: GameVisuals.fontFamily),
             ),
             actionsAlignment: MainAxisAlignment.spaceEvenly,
             actions: [
@@ -5308,7 +6859,7 @@ Future<void> playOpponentPrizeCardSound() async {
                     fontWeight: FontWeight.bold,
                     fontSize: 24, // Increased from 16
                     letterSpacing: 1.2,
-                    fontFamily: 'Balatro',
+                    fontFamily: GameVisuals.fontFamily,
                   ),
                 ),
               ),
@@ -5337,13 +6888,13 @@ Future<void> playOpponentPrizeCardSound() async {
                     fontWeight: FontWeight.bold,
                     fontSize: 24, // Increased from 16
                     letterSpacing: 1.2,
-                    fontFamily: 'Balatro',
+                    fontFamily: GameVisuals.fontFamily,
                   ),
                 ),
               ),
             ],
           ),
-        );
+        ));
 
         setState(() {
           _aceDialogOpen = false;
@@ -5440,6 +6991,7 @@ Future<void> playOpponentPrizeCardSound() async {
       if (field.length > 1) {
         setState(() {
           field.removeLast();
+          if (fieldPlayedByPlayer.isNotEmpty) fieldPlayedByPlayer.removeLast();
 
           // Remove the corresponding ace value from history
           if (fieldAceValueHistory.isNotEmpty) {
@@ -5457,7 +7009,7 @@ Future<void> playOpponentPrizeCardSound() async {
             fieldAceValue = null;
           }
 
-          playerModifiers['rewind'] = true;
+          _markModifierUsed('rewind');
           activePlayerModifier = null;
           activityLog.add('Field rewound!');
         });
@@ -5470,7 +7022,7 @@ Future<void> playOpponentPrizeCardSound() async {
       setState(() {
         playerMaxHandSize = 3; // Temporarily increase hand size
         safeDrawCards(playerHand, playerDrawPile, 1);
-        playerModifiers['draw1'] = true;
+        _markModifierUsed('draw1');
         activePlayerModifier = null;
         activityLog.add('Drew extra card!');
       });
@@ -5519,7 +7071,7 @@ Future<void> playOpponentPrizeCardSound() async {
       selectedOps.removeLast();
     }
 
-    if (gameMode == 'ai') {
+    if (_againstAi) {
       _trackPlayedCards(playedCards, true);
     }
 
@@ -5534,13 +7086,29 @@ Future<void> playOpponentPrizeCardSound() async {
     // Validate the move BEFORE updating local state
     bool isFirstPlay = field.isEmpty;
     bool isValidMove = false;
+    FieldPlayRelation? playRelation;
+    String prevFieldCard = field.isNotEmpty ? field.last : '2';
+    final int? prevFieldAceValue = fieldAceValue;
 
     if (!isFirstPlay) {
-      String prevFieldCard = field.isNotEmpty ? field.last : '2';
       // FIXED: Pass the modifier to validation
       isValidMove = isValidPlay(
           playedCards, selectedOps, prevFieldCard, aceOverrides,
           fieldAceValue: fieldAceValue, appliedModifier: appliedModifier);
+      if (isValidMove &&
+          gameMode == 'trials' &&
+          (_trial?.kind == TrialKind.doublesOnly ||
+              _trial?.kind == TrialKind.halvesOnly ||
+              _trial?.kind == TrialKind.matchingOnly)) {
+        playRelation = _playFieldRelation(
+          playedCards,
+          savedSelectedOps,
+          prevFieldCard,
+          aceOverrides,
+          appliedModifier: appliedModifier,
+          lastFieldAceValue: prevFieldAceValue,
+        );
+      }
     }
 
     // Remove cards from hand
@@ -5606,6 +7174,7 @@ Future<void> playOpponentPrizeCardSound() async {
 
     for (var card in cardsToAdd) {
       field.add(card);
+      fieldPlayedByPlayer.add(true);
     }
 
     // Track ace values for rewind — one entry per field card (same order as cardsToAdd).
@@ -5642,7 +7211,7 @@ Future<void> playOpponentPrizeCardSound() async {
     if (appliedModifier != null) {
       playDescription += ' ($appliedModifier)';
       // Mark modifier as used
-      playerModifiers[appliedModifier] = true;
+      _markModifierUsed(appliedModifier);
     }
 
     activityLog.add(playDescription);
@@ -5697,8 +7266,12 @@ Future<void> playOpponentPrizeCardSound() async {
       }
     });
   } else if (playerPrizeCards.isNotEmpty) {
+    final grantsPrize = _trialAllowsPrize(appliedModifier, savedSelectedOps, relation: playRelation);
+    if (grantsPrize) {
+    final prizesBefore = playerPrizeCards.length;
     HapticFeedback.mediumImpact();
     playerPrizeCards.removeLast();
+    _noteTrialPoint(prizesBefore, appliedModifier, playedCards, aceOverrides);
     // Only play sound if not the final prize card
     if (playerPrizeCards.isNotEmpty) {
       playerValidPlaysCount++; // Increment counter on valid play
@@ -5715,7 +7288,10 @@ Future<void> playOpponentPrizeCardSound() async {
             });
           }
         });
-      }
+    } else {
+      activityLog.add('No point');
+    }
+    }
       safeDrawCards(playerHand, playerDrawPile, 2);
       playerMaxHandSize = 2;
     } else {
@@ -5733,6 +7309,10 @@ Future<void> playOpponentPrizeCardSound() async {
     }
 
     safeDrawCards(playerHand, playerDrawPile, 2);
+    if (_trialEquipPending) {
+      _trialEquipPending = false;
+      _equipTrialCard();
+    }
 
     setState(() {
       if (gameMode == 'human') {
@@ -5749,10 +7329,10 @@ Future<void> playOpponentPrizeCardSound() async {
       selectedOps = savedSelectedOps;
       this.appliedModifier = appliedModifier; // FIXED: Store applied modifier
       await _updateFirebaseGameState();
-    } else if (!gameOver && (gameMode == 'ai' || gameMode == 'arcade')) {
+    } else if (!gameOver && (_againstAi || gameMode == 'arcade')) {
       turnTimer?.cancel();
       final delay = gameMode == 'arcade' ? const Duration(milliseconds: 1200) : const Duration(milliseconds: 1500);
-      Future.delayed(delay, opponentTurn);
+      _scheduleOpponentTurn(delay);
     }
 
     // Clear active modifier after use
@@ -5763,16 +7343,30 @@ Future<void> playOpponentPrizeCardSound() async {
     }
 
     checkForWin();
+    // A winning play can set gameOver after the AI turn was already queued; drop it.
+    if (gameOver) _invalidateOpponentTurns();
   }
 
   void opponentTurn() async {
     // Run opponent AI in single-player or arcade mode (not during tutorial)
-    if ((gameMode != 'ai' && gameMode != 'arcade') || gameOver || isTutorialActive) return;
+    if ((!_againstAi && gameMode != 'arcade') || gameOver || isTutorialActive) return;
 
     // Don't run if initial overlay is showing (user exited to menu)
     if (showInitialOverlay) return;
 
     if (gameOver) return;
+
+    // Wait out the opening shuffle/deal once, then play — don't re-check afterward
+    // (frame clock and fake-async can disagree slightly in tests).
+    if (_openingDealInProgress()) {
+      final epoch = _opponentTurnEpoch;
+      final count = _tactileDealCount();
+      final elapsed = _tactileDealElapsedMs() ?? 0;
+      final left = count <= 0 ? 48 : TactileDealTiming.totalMs(count) - elapsed;
+      await Future.delayed(Duration(milliseconds: left > 0 ? left : 16));
+      if (!mounted || epoch != _opponentTurnEpoch || gameOver || showInitialOverlay) return;
+      if (isTutorialActive) return;
+    }
     // In arcade mode, pause timer while opponent plays; in other modes, cancel timer
     if (gameMode != 'arcade') {
       turnTimer?.cancel();
@@ -5796,6 +7390,7 @@ Future<void> playOpponentPrizeCardSound() async {
         setState(() {
           message = "Opponent has no cards left!";
           isPlayerTurn = true;
+          _trialModUsedThisTurn = false;
         });
         startTimer();
         return;
@@ -5843,6 +7438,7 @@ Future<void> playOpponentPrizeCardSound() async {
               Random().nextDouble() < 0.3) {
             setState(() {
               field.removeLast();
+              if (fieldPlayedByPlayer.isNotEmpty) fieldPlayedByPlayer.removeLast();
 
               // Remove the corresponding ace value from history
               if (fieldAceValueHistory.isNotEmpty) {
@@ -5940,8 +7536,7 @@ Future<void> playOpponentPrizeCardSound() async {
               double playValue = aceVal.toDouble();
 
               // Try without modifier first
-              if (playValue == targetValue * 2 ||
-                  playValue == targetValue / 2) {
+              if (_reachesFieldTarget(playValue, targetValue)) {
                 validPlays.add({
                   'indices': [i],
                   'cards': [card],
@@ -5957,8 +7552,7 @@ Future<void> playOpponentPrizeCardSound() async {
               if (aiModifierToUse != null) {
                 double modifiedValue =
                     _applyModifierToValue(playValue, aiModifierToUse);
-                if (modifiedValue == targetValue * 2 ||
-                    modifiedValue == targetValue / 2) {
+                if (_reachesFieldTarget(modifiedValue, targetValue)) {
                   validPlays.add({
                     'indices': [i],
                     'cards': [card],
@@ -5976,7 +7570,7 @@ Future<void> playOpponentPrizeCardSound() async {
             double playValue = cardValue(card);
 
             // Try without modifier
-            if (playValue == targetValue * 2 || playValue == targetValue / 2) {
+            if (_reachesFieldTarget(playValue, targetValue)) {
               validPlays.add({
                 'indices': [i],
                 'cards': [card],
@@ -5992,8 +7586,7 @@ Future<void> playOpponentPrizeCardSound() async {
             if (aiModifierToUse != null) {
               double modifiedValue =
                   _applyModifierToValue(playValue, aiModifierToUse);
-              if (modifiedValue == targetValue * 2 ||
-                  modifiedValue == targetValue / 2) {
+              if (_reachesFieldTarget(modifiedValue, targetValue)) {
                 validPlays.add({
                   'indices': [i],
                   'cards': [card],
@@ -6036,8 +7629,7 @@ Future<void> playOpponentPrizeCardSound() async {
                       double result = op == '+' ? val1 + val2 : val1 - val2;
 
                       // Try without modifier
-                      if (result == targetValue * 2 ||
-                          result == targetValue / 2) {
+                      if (_reachesFieldTarget(result, targetValue)) {
                         validPlays.add({
                           'indices': [i, j],
                           'cards': [card1, card2],
@@ -6053,8 +7645,7 @@ Future<void> playOpponentPrizeCardSound() async {
                       if (aiModifierToUse != null) {
                         double modifiedResult =
                             _applyModifierToValue(result, aiModifierToUse);
-                        if (modifiedResult == targetValue * 2 ||
-                            modifiedResult == targetValue / 2) {
+                        if (_reachesFieldTarget(modifiedResult, targetValue)) {
                           validPlays.add({
                             'indices': [i, j],
                             'cards': [card1, card2],
@@ -6070,8 +7661,7 @@ Future<void> playOpponentPrizeCardSound() async {
                   } else {
                     double result = op == '+' ? val1 + val2 : val1 - val2;
 
-                    if (result == targetValue * 2 ||
-                        result == targetValue / 2) {
+                    if (_reachesFieldTarget(result, targetValue)) {
                       validPlays.add({
                         'indices': [i, j],
                         'cards': [card1, card2],
@@ -6086,8 +7676,7 @@ Future<void> playOpponentPrizeCardSound() async {
                     if (aiModifierToUse != null) {
                       double modifiedResult =
                           _applyModifierToValue(result, aiModifierToUse);
-                      if (modifiedResult == targetValue * 2 ||
-                          modifiedResult == targetValue / 2) {
+                      if (_reachesFieldTarget(modifiedResult, targetValue)) {
                         validPlays.add({
                           'indices': [i, j],
                           'cards': [card1, card2],
@@ -6106,7 +7695,7 @@ Future<void> playOpponentPrizeCardSound() async {
                   val2 = aceVal.toDouble();
                   double result = op == '+' ? val1 + val2 : val1 - val2;
 
-                  if (result == targetValue * 2 || result == targetValue / 2) {
+                  if (_reachesFieldTarget(result, targetValue)) {
                     validPlays.add({
                       'indices': [i, j],
                       'cards': [card1, card2],
@@ -6121,8 +7710,7 @@ Future<void> playOpponentPrizeCardSound() async {
                   if (aiModifierToUse != null) {
                     double modifiedResult =
                         _applyModifierToValue(result, aiModifierToUse);
-                    if (modifiedResult == targetValue * 2 ||
-                        modifiedResult == targetValue / 2) {
+                    if (_reachesFieldTarget(modifiedResult, targetValue)) {
                       validPlays.add({
                         'indices': [i, j],
                         'cards': [card1, card2],
@@ -6139,7 +7727,7 @@ Future<void> playOpponentPrizeCardSound() async {
                 // No aces
                 double result = op == '+' ? val1 + val2 : val1 - val2;
 
-                if (result == targetValue * 2 || result == targetValue / 2) {
+                if (_reachesFieldTarget(result, targetValue)) {
                   validPlays.add({
                     'indices': [i, j],
                     'cards': [card1, card2],
@@ -6154,8 +7742,7 @@ Future<void> playOpponentPrizeCardSound() async {
                 if (aiModifierToUse != null) {
                   double modifiedResult =
                       _applyModifierToValue(result, aiModifierToUse);
-                  if (modifiedResult == targetValue * 2 ||
-                      modifiedResult == targetValue / 2) {
+                  if (_reachesFieldTarget(modifiedResult, targetValue)) {
                     validPlays.add({
                       'indices': [i, j],
                       'cards': [card1, card2],
@@ -6264,6 +7851,7 @@ Future<void> playOpponentPrizeCardSound() async {
 
         // Add to field
         field.addAll(cardsToPlay);
+        fieldPlayedByPlayer.addAll(List.filled(cardsToPlay.length, false));
 
         // Trigger splash animation for opponent
         //_showCardSplash = true;
@@ -6386,6 +7974,7 @@ Future<void> playOpponentPrizeCardSound() async {
       // End turn
       setState(() {
         isPlayerTurn = true;
+        _trialModUsedThisTurn = false;
         message = "Your turn!";
         // Reset arcade shuffle for new turn
         if (gameMode == 'arcade') {
@@ -6583,6 +8172,9 @@ void _instantPlayCard(int index) async {
     final timerSize = isSmallPhone 
         ? 50.0 
         : (isShortScreen ? 55.0 : (isMobile ? 60.0 : (isTablet ? 75.0 : 90.0)));
+    final timerTotal = gameMode == 'trials' && usesSharedTrialClock(_trial?.kind)
+        ? trialClockSeconds(_trial!.kind)
+        : 10;
     return Padding(
       padding: EdgeInsets.only(left: isSmallPhone ? 8 : (isMobile ? 12 : 24)),
       child: SizedBox(
@@ -6592,7 +8184,9 @@ void _instantPlayCard(int index) async {
           alignment: Alignment.center,
           clipBehavior: Clip.none,
           children: [
-            AnalogPaperTimer(secondsLeft: timerSeconds, totalSeconds: 10, size: timerSize),
+            GameVisuals.isTactile
+                ? TactileTimer(secondsLeft: timerSeconds, totalSeconds: timerTotal, size: timerSize)
+                : AnalogPaperTimer(secondsLeft: timerSeconds, totalSeconds: timerTotal, size: timerSize),
             // Floating text animation for timer changes
             if (_showFloatingText)
               Positioned(
@@ -6607,7 +8201,7 @@ void _instantPlayCard(int index) async {
                         fontSize: timerSize * 0.4,
                         fontWeight: FontWeight.bold,
                         color: _floatingTextValue.startsWith('+') ? Colors.greenAccent : Colors.redAccent,
-                        fontFamily: 'Balatro',
+                        fontFamily: GameVisuals.fontFamily,
                         shadows: [
                           Shadow(
                             offset: const Offset(1, 1),
@@ -6644,7 +8238,7 @@ void _instantPlayCard(int index) async {
   return Row(
     mainAxisAlignment: MainAxisAlignment.center,
     children: [
-      for (int i = 0; i < playerAvailableModifiers.length && i < 3; i++) ...[
+      for (int i = 0; i < playerAvailableModifiers.length; i++) ...[
         if (i > 0) SizedBox(width: isSmallPhone ? 6 : (isMobile ? 8 : 12)),
         GestureDetector(
           onVerticalDragStart: (_) {
@@ -6685,8 +8279,8 @@ void _instantPlayCard(int index) async {
                     child: AnimatedModifierCard(
                       modifierType: playerAvailableModifiers[i],
                       tooltip: _getModifierTooltip(playerAvailableModifiers[i]),
-                      used: playerModifiers[playerAvailableModifiers[i]] ?? false,
-                      onTap: isPlayerTurn ? () => _useModifier(playerAvailableModifiers[i]) : null,
+                      used: _modifierShownUsed(i),
+                      onTap: isPlayerTurn && !_modifierShownUsed(i) ? () => _useModifier(playerAvailableModifiers[i]) : null,
                       isMobile: isMobile,
                       isSmallPhone: isSmallPhone,
                       isSelected: activePlayerModifier == playerAvailableModifiers[i],
@@ -6697,8 +8291,8 @@ void _instantPlayCard(int index) async {
               : AnimatedModifierCard(
                   modifierType: playerAvailableModifiers[i],
                   tooltip: _getModifierTooltip(playerAvailableModifiers[i]),
-                  used: playerModifiers[playerAvailableModifiers[i]] ?? false,
-                  onTap: isPlayerTurn ? () => _useModifier(playerAvailableModifiers[i]) : null,
+                  used: _modifierShownUsed(i),
+                  onTap: isPlayerTurn && !_modifierShownUsed(i) ? () => _useModifier(playerAvailableModifiers[i]) : null,
                   isMobile: isMobile,
                   isSmallPhone: isSmallPhone,
                   isSelected: activePlayerModifier == playerAvailableModifiers[i],
@@ -6806,6 +8400,9 @@ void _instantPlayCard(int index) async {
     required bool used,
     required bool isDisabled,
   }) {
+    if (GameVisuals.isTactile) {
+      return TactileModifierFace(type: modifierType, used: used);
+    }
     Widget face = Image.asset(
       _getModifierAssetPath(modifierType),
       fit: BoxFit.cover,
@@ -6853,9 +8450,7 @@ void _instantPlayCard(int index) async {
   return Row(
     mainAxisAlignment: MainAxisAlignment.center,
     children: List.generate(
-      opponentAvailableModifiers.length > 3
-          ? 3
-          : opponentAvailableModifiers.length,
+      opponentAvailableModifiers.length,
       (index) {
         if (index >= opponentAvailableModifiers.length) {
           return SizedBox.shrink();
@@ -6868,7 +8463,7 @@ void _instantPlayCard(int index) async {
         return Row(
           children: [
             if (index > 0) SizedBox(width: 8),
-            _buildOpponentModifierIndicator(displaySymbol, isUsed),
+            _buildOpponentModifierIndicator(displaySymbol, isUsed, modifierType: modifierKey),
           ],
         );
       },
@@ -6909,17 +8504,10 @@ void _instantPlayCard(int index) async {
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(8),
               border: Border.all(
-                color: const Color.fromARGB(255, 134, 158, 255),
+                color: GameVisuals.modifierBorder,
                 width: isSelected ? 3 : 2, // Thicker border when selected
               ),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withOpacity(0.4),
-                  blurRadius: 8,
-                  offset: const Offset(2, 4),
-                  spreadRadius: 1,
-                ),
-              ],
+              boxShadow: GameVisuals.cardShadow,
             ),
             child: ClipRRect(
               borderRadius: BorderRadius.circular(
@@ -6950,7 +8538,11 @@ void _instantPlayCard(int index) async {
     );
   }
 
-  Widget _buildOpponentModifierIndicator(String text, bool isUsed) {
+  Widget _buildOpponentModifierIndicator(String text, bool isUsed, {String? modifierType}) {
+    if (GameVisuals.isTactile) {
+      // Same operation-to-colour map as the player's modifier cards.
+      return TactileModChip(type: modifierType ?? text, used: isUsed);
+    }
     return Container(
       width: 24,
       height: 24,
@@ -6968,7 +8560,7 @@ void _instantPlayCard(int index) async {
         child: Text(
           text,
           style: TextStyle(
-            fontFamily: 'Balatro',
+            fontFamily: GameVisuals.fontFamily,
             color: isUsed ? Colors.grey : Colors.white,
             fontSize: 10,
             fontWeight: FontWeight.bold,
@@ -7031,28 +8623,20 @@ void _instantPlayCard(int index) async {
         Container(
           decoration: BoxDecoration(
             border: Border.all(
-              color: const Color.fromARGB(227, 103, 164, 255),
+              color: GameVisuals.selectionRowBorder,
               width: isSmallPhone ? 3 : 4,
             ),
             borderRadius: BorderRadius.circular(8),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withOpacity(0.4),
-                blurRadius: 8,
-                offset: const Offset(2, 4),
-                spreadRadius: 1,
-              ),
-            ],
+            boxShadow: GameVisuals.cardShadow,
           ),
           margin: EdgeInsets.symmetric(horizontal: cardSpacing),
           child: SizedBox(
             width: selectionCardWidth,
             height: selectionCardHeight,
             child: CardWidget(
-              value: cardValue == 'a' && _aceValueFromHandSwipe.containsKey(handIndex)
-                  ? '${_aceValueFromHandSwipe[handIndex]}'
-                  : cardValue,
+              value: _handCardFace(cardValue, handIndex),
               isJoker: cardValue == 'jkr',
+              wearEquip: true,
             ),
           ),
         ),
@@ -7169,6 +8753,524 @@ void _instantPlayCard(int index) async {
     );
   }
 
+
+  // ---- Tactile Versus / room modals ---------------------------------
+  /// Tactile Settings controls: same options and handlers as Classic's Material
+  /// widgets, drawn as ink-bordered cream pieces. Save is pinned by the shell.
+  Widget _flexIfTactile(Widget w) => GameVisuals.isTactile ? Flexible(child: w) : w;
+
+  Widget _settingsStat(String label, String value) {
+    return Column(
+      children: [
+        Text(
+          label,
+          textAlign: TextAlign.center,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
+            fontFamily: GameVisuals.fontFamily,
+            fontSize: 12,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          value,
+          style: TextStyle(
+            color: GameVisuals.isTactile ? TactilePalette.sky : Colors.blueAccent,
+            fontFamily: GameVisuals.fontFamily,
+            fontSize: 16,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+      ],
+    );
+  }
+
+  List<Widget> _buildTactileSettingsControls() {
+    Widget labelled(String label, Widget field) => Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Flexible(
+                child: Text(
+                  label,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: TactilePalette.ink,
+                    fontFamily: GameVisuals.fontFamily,
+                    fontSize: 14,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              field,
+            ],
+          ),
+        );
+    bool cardbackLocked(String name) => !cardbackUnlocked(name);
+    return [
+      const SizedBox(height: 6),
+      TactileCheckRow(
+        label: 'Volume',
+        value: volumeEnabled,
+        onChanged: (v) {
+          setState(() {
+            volumeEnabled = v;
+            _applyVolumeSetting();
+            _saveVolumeSetting();
+          });
+        },
+      ),
+      labelled(
+        'Difficulty:',
+        TactileMenuField<int>(
+          key: const ValueKey('tactile-settings-difficulty'),
+          value: defaultAiDifficulty,
+          compact: true,
+          items: const [
+            TactileMenuItem(1, 'Dull'),
+            TactileMenuItem(2, 'Keen'),
+            TactileMenuItem(3, 'Sharp'),
+          ],
+          onSelected: (v) async {
+            setState(() {
+              defaultAiDifficulty = v;
+              aiDifficulty = v; // Immediately reflect in selector
+            });
+            await _saveDefaultDifficulty();
+          },
+        ),
+      ),
+      labelled(
+        'Cardback:',
+        TactileMenuField<String>(
+          key: const ValueKey('tactile-settings-cardback'),
+          value: cardbackChoice,
+          compact: true,
+          items: [
+            for (final option in kCardbackOptions)
+              TactileMenuItem(option.name, option.name, locked: cardbackLocked(option.name)),
+          ],
+          onSelected: (v) => _selectCardback(v),
+        ),
+      ),
+      const SizedBox(height: 14),
+      Row(
+        children: [
+          Expanded(
+            child: TactileSlabButton(
+              key: const ValueKey('tactile-settings-guide'),
+              label: 'Player Guide',
+              color: TactilePalette.sky,
+              height: 42,
+              fontSize: 14,
+              depth: 5,
+              radius: 14,
+              outline: 3,
+              cssShine: true,
+              horizontalPadding: 8,
+              onPressed: () async {
+                setState(() => showSettings = false);
+                try {
+                  await launchUrl(
+                    Uri.parse('https://anthonyraad.github.io/8XGuide/'),
+                    mode: LaunchMode.externalApplication,
+                    webOnlyWindowName: '_blank',
+                  );
+                } catch (e) {
+                  debugPrint('Player Guide link failed: $e');
+                }
+              },
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: TactileSlabButton(
+              key: const ValueKey('tactile-settings-set-name'),
+              label: 'Set Name',
+              color: TactilePalette.playLavender,
+              height: 42,
+              fontSize: 14,
+              depth: 5,
+              radius: 14,
+              outline: 3,
+              cssShine: true,
+              horizontalPadding: 8,
+              onPressed: _openSetNameFromSettings,
+            ),
+          ),
+        ],
+      ),
+    ];
+  }
+
+  void _openLeaderboardFromSettings() {
+    setState(() {
+      // The scrim behind Settings also receives this tap and clears
+      // showSettings. Swap in the same turn so that dismiss cannot
+      // cancel the open while a fetch is still in flight.
+      _leaderboardEntries = null;
+      showSettings = false;
+      showLeaderboard = true;
+    });
+  }
+
+  Future<void> _openSetNameFromSettings() async {
+    setState(() => showSettings = false);
+    final newNick = await _showNicknameEntryDialog(
+      initialNickname: arcadePlayerNickname ?? '',
+      isEditing: true,
+    );
+    if (!mounted || newNick == null) return;
+    final oldNick = arcadePlayerNickname ?? '';
+    if (newNick.isNotEmpty) {
+      await _saveArcadePlayerNickname(newNick);
+      if (oldNick.isNotEmpty && newNick != oldNick) {
+        await _updateNicknameInLeaderboard(oldNick, newNick);
+      }
+    }
+  }
+
+  Widget _settingsShell({required bool isMobile, required Widget child, Widget? footer}) {
+    final maxW = MediaQuery.of(context).size.width - 40;
+    final width = (isMobile ? 320.0 : 420.0).clamp(0.0, maxW).toDouble();
+    if (GameVisuals.isTactile) {
+      // The Save slab is pinned under the scrolling controls, so a small phone
+      // can never push it against (or past) the bottom edge of the panel.
+      return TactilePanel(
+        width: width,
+        maxHeight: MediaQuery.of(context).size.height * 0.85,
+        padding: const EdgeInsets.fromLTRB(16, 18, 16, 18),
+        child: footer == null
+            ? SingleChildScrollView(child: child)
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(child: SingleChildScrollView(child: child)),
+                  const SizedBox(height: 14),
+                  footer,
+                ],
+              ),
+      );
+    }
+    return Container(
+      width: width,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.grey[900],
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: child,
+    );
+  }
+
+  Widget _tactileModalButton({
+    required String label,
+    required VoidCallback onPressed,
+    required Color color,
+    Widget? leading,
+  }) {
+    return SizedBox(
+      width: double.infinity,
+      child: TactileSlabButton(
+        label: label,
+        onPressed: onPressed,
+        color: color,
+        textColor: TactilePalette.ink,
+        height: 52,
+        fontSize: 18,
+        depth: 6,
+        radius: 16,
+        outline: 3,
+        cssShine: true,
+        leading: leading,
+      ),
+    );
+  }
+
+  Widget _tactileModalFrame({required bool isMobile, required Widget child, bool scaleIn = true, double width = 300, Color? scrim, Key? panelKey, Color? color}) {
+    final modalMaxWidth = MediaQuery.of(context).size.width - 40;
+    final panel = Padding(
+      padding: const EdgeInsets.all(20),
+      child: TactilePanel(
+        key: panelKey,
+        width: (isMobile ? width : width + 100).clamp(0.0, modalMaxWidth).toDouble(),
+        color: color ?? TactilePalette.cream,
+        child: child,
+      ),
+    );
+    return Positioned.fill(
+      child: Container(
+        color: scrim ?? GameVisuals.homeScrim,
+        child: Center(child: scaleIn ? _ScaleInOverlay(child: panel) : panel),
+      ),
+    );
+  }
+
+  Widget _tactileModalTitle(String title, {Widget? leading}) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (leading != null) ...[leading, const SizedBox(height: 12)],
+        Text(
+          title,
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontFamily: GameVisuals.fontFamily,
+            fontSize: 24,
+            height: 1.15,
+            color: TactilePalette.ink,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _tactileLinkButton(String label, VoidCallback onPressed) {
+    return TextButton(
+      onPressed: onPressed,
+      child: Text(
+        label,
+        style: const TextStyle(
+          fontFamily: GameVisuals.fontFamily,
+          fontSize: 16,
+          color: TactilePalette.ink,
+        ),
+      ),
+    );
+  }
+
+  Widget _tactileSearchingContent() {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const SizedBox(
+          width: 48,
+          height: 48,
+          child: CircularProgressIndicator(color: TactilePalette.sky, strokeWidth: 4),
+        ),
+        const SizedBox(height: 20),
+        const Text(
+          'Quick Play',
+          style: TextStyle(
+            color: TactilePalette.ink,
+            fontFamily: GameVisuals.fontFamily,
+            fontSize: 24,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          waitingForOpponent ? 'Waiting for opponent...' : 'Searching for game...',
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            color: TactilePalette.ink,
+            fontFamily: GameVisuals.fontFamily,
+            fontSize: 14,
+          ),
+        ),
+        const SizedBox(height: 24),
+        _tactileLinkButton('Cancel', _cancelQuickMatch),
+      ],
+    );
+  }
+
+  Widget _tactileRoomSelectionOverlay({required bool isMobile}) {
+    return _tactileModalFrame(
+      isMobile: isMobile,
+      // The home screen is already dimmed while quick play is searching.
+      scrim: (showInitialOverlay && isSearchingForGame) ? Colors.transparent : null,
+      child: isSearchingForGame
+          ? _tactileSearchingContent()
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _tactileModalTitle(
+                  'Versus Mode',
+                  leading: const TactileStrokeIcon(TactileGlyphIcon.users, color: TactilePalette.ink, size: 36),
+                ),
+                const SizedBox(height: 20),
+                if (connectionStatus.isNotEmpty && !isSearchingForGame) ...[
+                  Text(
+                    connectionStatus,
+                    style: TextStyle(
+                      color: connectionStatus.contains('Error')
+                          ? TactilePalette.coralInk
+                          : TactilePalette.ink,
+                      fontFamily: GameVisuals.fontFamily,
+                      fontSize: 14,
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 16),
+                ],
+                _tactileModalButton(
+                  label: 'Quick Play',
+                  onPressed: _searchForGame,
+                  color: TactilePalette.playSeafoam,
+                ),
+                const SizedBox(height: 18),
+                const Row(
+                  children: [
+                    Expanded(child: Divider(color: TactilePalette.ink, thickness: 1.5)),
+                    Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 10),
+                      child: Text(
+                        'or use a room code',
+                        style: TextStyle(
+                          color: TactilePalette.ink,
+                          fontFamily: GameVisuals.fontFamily,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                    Expanded(child: Divider(color: TactilePalette.ink, thickness: 1.5)),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _tactileModalButton(
+                        label: 'Create',
+                        onPressed: _createRoom,
+                        color: TactilePalette.playLavender,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _tactileModalButton(
+                        label: 'Join',
+                        onPressed: () {
+                          setState(() {
+                            showJoinRoom = true;
+                            showRoomSelection = false;
+                          });
+                        },
+                        color: TactilePalette.sky,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                _tactileLinkButton('Cancel', _cancelRoomSelection),
+              ],
+            ),
+    );
+  }
+
+  Widget _tactileCreateRoomOverlay({required bool isMobile}) {
+    return _tactileModalFrame(
+      isMobile: isMobile,
+      scaleIn: false,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _tactileModalTitle('Create Room'),
+          const SizedBox(height: 20),
+          if (waitingForOpponent) ...[
+            Text(
+              'Room Code: $roomCode',
+              style: const TextStyle(
+                color: TactilePalette.ink,
+                fontSize: 22,
+                letterSpacing: 2,
+                fontFamily: GameVisuals.fontFamily,
+              ),
+            ),
+            const SizedBox(height: 16),
+            const SizedBox(
+              width: 36,
+              height: 36,
+              child: CircularProgressIndicator(color: TactilePalette.sky, strokeWidth: 3.5),
+            ),
+            const SizedBox(height: 16),
+            const Text(
+              'Waiting for opponent...',
+              style: TextStyle(color: TactilePalette.ink, fontFamily: GameVisuals.fontFamily, fontSize: 14),
+            ),
+            const SizedBox(height: 20),
+            _tactileLinkButton('Cancel', _leaveRoom),
+          ] else ...[
+            _tactileModalButton(
+              label: 'Create',
+              onPressed: _createRoom,
+              color: TactilePalette.playLavender,
+            ),
+            const SizedBox(height: 8),
+            _tactileLinkButton('Back', () {
+              setState(() {
+                showCreateRoom = false;
+                showRoomSelection = true;
+              });
+            }),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _tactileJoinRoomOverlay({required bool isMobile}) {
+    final field = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(12),
+      borderSide: const BorderSide(color: TactilePalette.ink, width: 3),
+    );
+    return _tactileModalFrame(
+      isMobile: isMobile,
+      scaleIn: false,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _tactileModalTitle('Join Room'),
+          const SizedBox(height: 20),
+          TextField(
+            controller: roomCodeController,
+            decoration: InputDecoration(
+              hintText: 'Enter room code',
+              hintStyle: TextStyle(
+                fontFamily: GameVisuals.fontFamily,
+                color: TactilePalette.ink.withValues(alpha: 0.45),
+              ),
+              filled: true,
+              fillColor: TactilePalette.cream,
+              border: field,
+              enabledBorder: field,
+              focusedBorder: field,
+            ),
+            style: const TextStyle(
+              fontFamily: GameVisuals.fontFamily,
+              color: TactilePalette.ink,
+              fontSize: 20,
+              letterSpacing: 2,
+            ),
+            textCapitalization: TextCapitalization.characters,
+            maxLength: 3,
+          ),
+          const SizedBox(height: 16),
+          _tactileModalButton(
+            label: 'Join',
+            onPressed: () {
+              if (roomCodeController.text.trim().isNotEmpty) {
+                _joinRoom(roomCodeController.text.trim());
+              }
+            },
+            color: TactilePalette.sky,
+          ),
+          const SizedBox(height: 8),
+          _tactileLinkButton('Back', () {
+            setState(() {
+              showJoinRoom = false;
+              showRoomSelection = true;
+              roomCodeController.clear();
+            });
+          }),
+        ],
+      ),
+    );
+  }
+
   Widget _buildSearchingContent() {
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -7179,7 +9281,7 @@ void _instantPlayCard(int index) async {
           'Quick Play',
           style: TextStyle(
             color: Color.fromARGB(255, 0, 188, 212),
-            fontFamily: 'Balatro',
+            fontFamily: GameVisuals.fontFamily,
             fontSize: 24,
             fontWeight: FontWeight.bold,
           ),
@@ -7191,7 +9293,7 @@ void _instantPlayCard(int index) async {
               : 'Searching for game...',
           style: const TextStyle(
             color: Colors.white70,
-            fontFamily: 'Balatro',
+            fontFamily: GameVisuals.fontFamily,
             fontSize: 14,
           ),
         ),
@@ -7199,7 +9301,7 @@ void _instantPlayCard(int index) async {
         TextButton.icon(
           onPressed: _cancelQuickMatch,
           icon: const Icon(Icons.close, size: 18),
-          label: const Text('Cancel', style: TextStyle(fontFamily: 'Balatro')),
+          label: const Text('Cancel', style: TextStyle(fontFamily: GameVisuals.fontFamily)),
           style: TextButton.styleFrom(
             foregroundColor: Colors.white54,
           ),
@@ -7260,7 +9362,7 @@ void _instantPlayCard(int index) async {
                   fontWeight: FontWeight.bold,
                   fontSize: isMobile ? 11 : 13,
                   letterSpacing: 0.8,
-                  fontFamily: 'Balatro',
+                  fontFamily: GameVisuals.fontFamily,
                 ),
               ),
             ],
@@ -7271,6 +9373,7 @@ void _instantPlayCard(int index) async {
   }
 
   Widget buildRoomSelectionOverlay({required bool isMobile}) {
+    if (GameVisuals.isTactile) return _tactileRoomSelectionOverlay(isMobile: isMobile);
     final modalMaxWidth = MediaQuery.of(context).size.width - 40;
     return Positioned.fill(
       child: Container(
@@ -7305,7 +9408,7 @@ void _instantPlayCard(int index) async {
                   'Versus Mode',
                   style: TextStyle(
                     color: Color.fromARGB(255, 92, 96, 255),
-                    fontFamily: 'Balatro',
+                    fontFamily: GameVisuals.fontFamily,
                     fontSize: 24,
                     fontWeight: FontWeight.bold,
                   ),
@@ -7341,7 +9444,7 @@ void _instantPlayCard(int index) async {
                       Text(
                         'Quick Play',
                         style: TextStyle(
-                          fontFamily: 'Balatro',
+                          fontFamily: GameVisuals.fontFamily,
                           fontSize: 16,
                           fontWeight: FontWeight.bold,
                         ),
@@ -7365,7 +9468,7 @@ void _instantPlayCard(int index) async {
                         'or use a room code',
                         style: TextStyle(
                           color: Colors.white38,
-                          fontFamily: 'Balatro',
+                          fontFamily: GameVisuals.fontFamily,
                           fontSize: 12,
                         ),
                       ),
@@ -7390,7 +9493,7 @@ void _instantPlayCard(int index) async {
                           minimumSize: const Size(0, 44),
                         ),
                         onPressed: _createRoom,
-                        child: const Text('Create', style: TextStyle(fontFamily: 'Balatro')),
+                        child: const Text('Create', style: TextStyle(fontFamily: GameVisuals.fontFamily)),
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -7407,7 +9510,7 @@ void _instantPlayCard(int index) async {
                             showRoomSelection = false;
                           });
                         },
-                        child: const Text('Join', style: TextStyle(fontFamily: 'Balatro')),
+                        child: const Text('Join', style: TextStyle(fontFamily: GameVisuals.fontFamily)),
                       ),
                     ),
                   ],
@@ -7417,7 +9520,7 @@ void _instantPlayCard(int index) async {
                   onPressed: _cancelRoomSelection,
                   child: const Text(
                     'Cancel',
-                    style: TextStyle(color: Colors.white54, fontFamily: 'Balatro'),
+                    style: TextStyle(color: Colors.white54, fontFamily: GameVisuals.fontFamily),
                   ),
                 ),
               ],
@@ -7430,6 +9533,7 @@ void _instantPlayCard(int index) async {
   }
 
   Widget buildCreateRoomOverlay({required bool isMobile}) {
+    if (GameVisuals.isTactile) return _tactileCreateRoomOverlay(isMobile: isMobile);
     final modalMaxWidth = MediaQuery.of(context).size.width - 40;
     return Positioned.fill(
       child: Container(
@@ -7462,7 +9566,7 @@ void _instantPlayCard(int index) async {
                     color: Color.fromARGB(255, 255, 64, 129),
                     fontSize: 24,
                     fontWeight: FontWeight.bold,
-                    fontFamily: 'Balatro',
+                    fontFamily: GameVisuals.fontFamily,
                   ),
                 ),
                 const SizedBox(height: 24),
@@ -7474,7 +9578,7 @@ void _instantPlayCard(int index) async {
                       fontSize: 20,
                       fontWeight: FontWeight.bold,
                       letterSpacing: 2,
-                      fontFamily: 'Balatro',
+                      fontFamily: GameVisuals.fontFamily,
                     ),
                   ),
                   const SizedBox(height: 16),
@@ -7484,7 +9588,7 @@ void _instantPlayCard(int index) async {
                   const SizedBox(height: 16),
                   const Text(
                     'Waiting for opponent...',
-                    style: TextStyle(color: Color.fromARGB(179, 237, 239, 240), fontFamily: 'Balatro'),
+                    style: TextStyle(color: Color.fromARGB(179, 237, 239, 240), fontFamily: GameVisuals.fontFamily),
                   ),
                   const SizedBox(height: 24),
                   TextButton(
@@ -7493,7 +9597,7 @@ void _instantPlayCard(int index) async {
                     },
                     child: const Text(
                       'Cancel',
-                      style: TextStyle(color: Colors.white54, fontFamily: 'Balatro'),
+                      style: TextStyle(color: Colors.white54, fontFamily: GameVisuals.fontFamily),
                     ),
                   ),
                 ] else ...[
@@ -7504,7 +9608,7 @@ void _instantPlayCard(int index) async {
                       minimumSize: const Size(double.infinity, 48),
                     ),
                     onPressed: _createRoom,
-                    child: const Text('Create', style: TextStyle(fontFamily: 'Balatro')),
+                    child: const Text('Create', style: TextStyle(fontFamily: GameVisuals.fontFamily)),
                   ),
                   const SizedBox(height: 16),
                   TextButton(
@@ -7516,7 +9620,7 @@ void _instantPlayCard(int index) async {
                     },
                     child: const Text(
                       'Back',
-                      style: TextStyle(color: Colors.white54, fontFamily: 'Balatro'),
+                      style: TextStyle(color: Colors.white54, fontFamily: GameVisuals.fontFamily),
                     ),
                   ),
                 ],
@@ -7529,6 +9633,7 @@ void _instantPlayCard(int index) async {
   }
 
   Widget buildJoinRoomOverlay({required bool isMobile}) {
+    if (GameVisuals.isTactile) return _tactileJoinRoomOverlay(isMobile: isMobile);
     final modalMaxWidth = MediaQuery.of(context).size.width - 40;
     return Positioned.fill(
       child: Container(
@@ -7558,7 +9663,7 @@ void _instantPlayCard(int index) async {
                 Text(
                   'Join Room',
                   style: const TextStyle(
-                    fontFamily: 'Balatro',
+                    fontFamily: GameVisuals.fontFamily,
                     color: Color.fromARGB(255, 255, 64, 129),
                     fontSize: 24,
                     fontWeight: FontWeight.bold,
@@ -7570,7 +9675,7 @@ void _instantPlayCard(int index) async {
                   decoration: InputDecoration(
                     hintText: 'Enter room code',
                     hintStyle: const TextStyle(
-                      fontFamily: 'Balatro',
+                      fontFamily: GameVisuals.fontFamily,
                       color: Colors.white54,
                     ),
                     border: OutlineInputBorder(
@@ -7585,7 +9690,7 @@ void _instantPlayCard(int index) async {
                     ),
                   ),
                   style: const TextStyle(
-                    fontFamily: 'Balatro',
+                    fontFamily: GameVisuals.fontFamily,
                     color: Colors.white,
                   ),
                   textCapitalization: TextCapitalization.characters,
@@ -7603,7 +9708,7 @@ void _instantPlayCard(int index) async {
                       _joinRoom(roomCodeController.text.trim());
                     }
                   },
-                  child: const Text('Join', style: TextStyle(fontFamily: 'Balatro')),
+                  child: const Text('Join', style: TextStyle(fontFamily: GameVisuals.fontFamily)),
                 ),
                 const SizedBox(height: 16),
                 TextButton(
@@ -7617,7 +9722,7 @@ void _instantPlayCard(int index) async {
                   child: const Text(
                     'Back',
                     style: TextStyle(
-                      fontFamily: 'Balatro',
+                      fontFamily: GameVisuals.fontFamily,
                       color: Colors.white54,
                     ),
                   ),
@@ -7707,7 +9812,7 @@ Widget build(BuildContext context) {
     fit: StackFit.expand,
     children: [
       // Keep a dark background behind the playmat during transitions
-      Container(color: Colors.black),
+      Container(color: GameVisuals.tableBackdrop),
       AnimatedSwitcher(
         duration: const Duration(milliseconds: 900),
         switchInCurve: Curves.easeInOut,
@@ -7721,7 +9826,7 @@ Widget build(BuildContext context) {
         child: RepaintBoundary(
           key: ValueKey(backgrounds[currentBackgroundIndex]),
           child: Transform.scale(
-            scale: 4.25,
+            scale: GameVisuals.playmatScale,
             child: Image.asset(
               backgrounds[currentBackgroundIndex],
               fit: BoxFit.cover,
@@ -7730,6 +9835,17 @@ Widget build(BuildContext context) {
           ),
         ),
       ),
+      // Tactile: outlined clouds + readability scrim, cross-fading with the playmat.
+      if (GameVisuals.isTactile)
+        AnimatedSwitcher(
+          duration: const Duration(milliseconds: 900),
+          switchInCurve: Curves.easeInOut,
+          switchOutCurve: Curves.easeInOut,
+          child: TactileSkyOverlay(
+            key: ValueKey('sky_${backgrounds[currentBackgroundIndex]}'),
+            playmatAsset: backgrounds[currentBackgroundIndex],
+          ),
+        ),
     ],
   ),
 ),
@@ -7809,20 +9925,19 @@ Widget build(BuildContext context) {
                                           height: prizeCardHeight,
                                           decoration: BoxDecoration(
                                             borderRadius: BorderRadius.circular(8),
-                                            boxShadow: [
-                                              BoxShadow(
-                                                color: Colors.black.withOpacity(0.4),
-                                                blurRadius: 8,
-                                                offset: const Offset(2, 4),
-                                                spreadRadius: 1,
-                                              ),
-                                            ],
+                                            boxShadow: GameVisuals.cardShadow,
                                           ),
-                                          child: CardWidget(
-                                            isCardBack: true,
-                                            cardBackAsset: gameMode == 'ai'
-                                                ? aiOpponentCardbackAsset
-                                                : (playerCardbackAssets[opponentId] ?? CardWidget.defaultCardBackAsset),
+                                          child: _dealCard(
+                                            group: 'op',
+                                            index: index,
+                                            cardWidth: prizeCardWidth,
+                                            tilt: (index - 1) * -7.0,
+                                            child: CardWidget(
+                                              isCardBack: true,
+                                              cardBackAsset: _againstAi
+                                                  ? aiOpponentCardbackAsset
+                                                  : (playerCardbackAssets[opponentId] ?? CardWidget.defaultCardBackAsset),
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -7836,7 +9951,7 @@ Widget build(BuildContext context) {
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: List.generate(
                                 opponentHand.length,
-                                (_) => Padding(
+                                (oi) => Padding(
                                   padding: EdgeInsets.symmetric(
                                     horizontal: horizontalCardSpacing / 2,
                                   ),
@@ -7845,20 +9960,19 @@ Widget build(BuildContext context) {
                                     height: opponentCardHeight,
                                     decoration: BoxDecoration(
                                       borderRadius: BorderRadius.circular(8),
-                                      boxShadow: [
-                                        BoxShadow(
-                                          color: Colors.black.withOpacity(0.4),
-                                          blurRadius: 8,
-                                          offset: const Offset(2, 4),
-                                          spreadRadius: 1,
-                                        ),
-                                      ],
+                                      boxShadow: GameVisuals.cardShadow,
                                     ),
-                                    child: CardWidget(
-                                      isCardBack: true,
-                                      cardBackAsset: gameMode == 'ai'
-                                          ? aiOpponentCardbackAsset
-                                          : (playerCardbackAssets[opponentId] ?? CardWidget.defaultCardBackAsset),
+                                    child: _dealCard(
+                                      group: 'oh',
+                                      index: oi,
+                                      cardWidth: opponentCardWidth,
+                                      tilt: oi.isOdd ? 6 : -6,
+                                      child: CardWidget(
+                                        isCardBack: true,
+                                        cardBackAsset: _againstAi
+                                            ? aiOpponentCardbackAsset
+                                            : (playerCardbackAssets[opponentId] ?? CardWidget.defaultCardBackAsset),
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -7871,8 +9985,9 @@ Widget build(BuildContext context) {
                               children: [
                                 Expanded(
                                   flex: isMobile ? 1 : 2,
-                                  child: !showInitialOverlay
+                                  child: (!showInitialOverlay && _logBoxVisible())
                                       ? Container(
+                                          key: const ValueKey('match-log-box'),
                                           constraints: BoxConstraints(
                                             maxWidth: isSmallPhone
                                                 ? 140
@@ -7886,18 +10001,25 @@ Widget build(BuildContext context) {
                                           ),
                                           margin: EdgeInsets.only(
                                             right: isMobile ? 8 : 12,
+                                            // Room for the hard lip. Buttons drop twice their outline.
+                                            bottom: GameVisuals.isTactile ? 5 : 0,
                                           ),
                                           decoration: BoxDecoration(
-                                            color: const Color.fromARGB(
-                                                    180, 48, 43, 51)
-                                                .withOpacity(0.15),
+                                            color: GameVisuals.logBoxFill,
                                             borderRadius:
                                                 BorderRadius.circular(8),
                                             border: Border.all(
-                                              color:
-                                                  Colors.white.withOpacity(0.1),
-                                              width: 0.5,
+                                              color: GameVisuals.logBoxBorder,
+                                              width: GameVisuals.isTactile ? 2.5 : 0.5,
                                             ),
+                                            boxShadow: GameVisuals.isTactile
+                                                ? const [
+                                                    BoxShadow(
+                                                      color: TactilePalette.ink,
+                                                      offset: Offset(0, 5),
+                                                    ),
+                                                  ]
+                                                : null,
                                           ),
                                           alignment: Alignment.centerLeft,
                                           child: AnimatedSwitcher(
@@ -7915,13 +10037,13 @@ Widget build(BuildContext context) {
                                                     textAlign: TextAlign.left,
                                                     characterDuration: const Duration(milliseconds: 18),
                                                     style: TextStyle(
-                                                      color: activityLogColor,
+                                                      color: GameVisuals.logText(activityLogColor),
                                                       fontSize: isMobile
                                                           ? 14
                                                           : (isTablet ? 14 : 16),
                                                       height: 1.2,
                                                       fontWeight: FontWeight.w500,
-                                                      fontFamily: 'Balatro',
+                                                      fontFamily: GameVisuals.fontFamily,
                                                     ),
                                                   )
                                                 : const SizedBox.shrink(key: ValueKey('empty')),
@@ -7932,10 +10054,49 @@ Widget build(BuildContext context) {
                                 Stack(
   clipBehavior: Clip.none,
   children: [
+    // Tactile: cards resting under the top card, each at its own slight tilt.
+    if (GameVisuals.isTactile && field.length > 1)
+      for (var pi_ = max(0, field.length - 3); pi_ < field.length - 1; pi_++)
+        Positioned.fill(
+          key: ValueKey('pile_under_$pi_'),
+          child: TactilePileCard(
+            pose: TactilePilePose.of(pi_, field[pi_], fieldCardWidth),
+            child: CardWidget(
+              value: field[pi_] == 'a'
+                  ? '${((pi_ < fieldAceValueHistory.length ? fieldAceValueHistory[pi_] : null) ?? 14).toInt()}'
+                  : field[pi_],
+              isJoker: field[pi_] == 'jkr',
+              wearEquip: _playerPlayedFieldCard(pi_),
+              equippedId: _remoteEquippedCard(pi_),
+            ),
+          ),
+        ),
     AnimatedSwitcher(
+      key: const ValueKey('field_switcher'),
       duration: const Duration(milliseconds: 280),
+      layoutBuilder: GameVisuals.isTactile
+          ? (Widget? current, List<Widget> previous) => Stack(
+                alignment: Alignment.center,
+                clipBehavior: Clip.none,
+                children: <Widget>[...previous, if (current != null) current],
+              )
+          : AnimatedSwitcher.defaultLayoutBuilder,
       transitionBuilder: (Widget child,
           Animation<double> animation) {
+        if (GameVisuals.isTactile) {
+          // The incoming card is opaque at once (it lowers itself, see
+          // TactileLandingCard) and the previous top card now sits in the pile
+          // underneath, so only a card leaving an emptied field fades out. The
+          // structure never changes, so the card keeps its state.
+          return AnimatedBuilder(
+            animation: animation,
+            child: child,
+            builder: (context, c) => Opacity(
+              opacity: animation.status == AnimationStatus.reverse ? animation.value : 1.0,
+              child: c,
+            ),
+          );
+        }
         // Subtle downward placement animation
         final slideAnimation = Tween<Offset>(
           begin: const Offset(0, -0.065), // Start slightly above
@@ -7975,25 +10136,50 @@ Widget build(BuildContext context) {
               decoration: BoxDecoration(
                 borderRadius:
                     BorderRadius.circular(8),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black
-                        .withOpacity(0.4),
-                    blurRadius: 8,
-                    offset: const Offset(2, 4),
-                    spreadRadius: 1,
-                  ),
-                ],
+                boxShadow: GameVisuals.cardShadow,
               ),
-              child: CardWidget(
-                value: field.last == 'a'
-                    ? '${(fieldAceValue ?? 14).toInt()}'
-                    : field.last,
-                isJoker: field.last == 'jkr',
-              ),
+              child: () {
+                final topCard = CardWidget(
+                  value: field.last == 'a'
+                      ? '${(fieldAceValue ?? 14).toInt()}'
+                      : field.last,
+                  isJoker: field.last == 'jkr',
+                  wearEquip: _playerPlayedFieldCard(field.length - 1),
+                  equippedId: _remoteEquippedCard(field.length - 1),
+                );
+                return GameVisuals.isTactile
+                    ? TactileLandingCard(
+                        pose: TactilePilePose.of(field.length - 1, field.last, fieldCardWidth),
+                        child: topCard,
+                      )
+                    : topCard;
+              }(),
             )
           : const SizedBox.shrink(),
     ),
+    // Tactile opening deal: the deck at the centre of the board.
+    if (_tactileDealElapsedMs() case final dealMs?)
+      if (dealMs < TactileDealTiming.totalMs(_tactileDealCount()) && _tactileDealCount() > 0)
+        Positioned.fill(
+          key: const ValueKey('tactile_deck_slot'),
+          child: OverflowBox(
+            maxWidth: double.infinity,
+            maxHeight: double.infinity,
+            child: KeyedSubtree(
+              key: _tactileDeckKey,
+              child: TactileDealDeck(
+                key: ValueKey('tdeck_$_tactileDealId'),
+                count: _tactileDealCount(),
+                startElapsedMs: dealMs,
+                deckWidth: _tactileDeckWidth,
+                back: CardWidget(
+                  isCardBack: true,
+                  cardBackAsset: playerCardbackAssets[playerId] ?? CardWidget.defaultCardBackAsset,
+                ),
+              ),
+            ),
+          ),
+        ),
     // Card splash effect
     if (_showCardSplash && field.isNotEmpty)
       Positioned.fill(
@@ -8059,7 +10245,7 @@ Widget build(BuildContext context) {
       bool isSelected = selectedIndices.contains(index);
       bool isInteractive = isPlayerTurn && !gameOver;
       
-      return KeyedSubtree(
+      final handCard = KeyedSubtree(
         key: index < _playerCardKeys.length ? _playerCardKeys[index] : null,
         child: AnimatedBuilder(
         animation: _mulliganShakeAnimation,
@@ -8111,7 +10297,7 @@ Widget build(BuildContext context) {
                   }
                 }
               : null,
-          onHorizontalDragStart: isInteractive && cardValue == 'a'
+          onHorizontalDragStart: isInteractive && cardValue == 'a' && _trialLockedAce == null
               ? (_) {
                   setState(() {
                     _swipingAceIndex = index;
@@ -8120,7 +10306,7 @@ Widget build(BuildContext context) {
                   });
                 }
               : null,
-          onHorizontalDragUpdate: isInteractive && cardValue == 'a' && _swipingAceIndex == index
+          onHorizontalDragUpdate: isInteractive && cardValue == 'a' && _trialLockedAce == null && _swipingAceIndex == index
               ? (details) {
                   setState(() {
                     _swipeAceDirection = details.delta.dx < 0 ? -1 : 1;
@@ -8128,7 +10314,7 @@ Widget build(BuildContext context) {
                   });
                 }
               : null,
-          onHorizontalDragEnd: isInteractive && cardValue == 'a'
+          onHorizontalDragEnd: isInteractive && cardValue == 'a' && _trialLockedAce == null
               ? (details) {
                   final velocity = details.primaryVelocity ?? 0.0;
                   if (velocity.abs() > 300) {
@@ -8187,14 +10373,14 @@ Widget build(BuildContext context) {
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(
                     color: isSelected
-                        ? const Color.fromARGB(200, 100, 180, 255)
+                        ? GameVisuals.selectedCardBorder
                         : Colors.transparent,
-                    width: isSelected ? 2.5 : 0,
+                    width: isSelected ? (GameVisuals.isTactile ? 3.5 : 2.5) : 0,
                   ),
-                  boxShadow: [
+                  boxShadow: (GameVisuals.isTactile && !isSelected) ? const <BoxShadow>[] : [
                     BoxShadow(
                       color: isSelected
-                          ? const Color.fromARGB(60, 100, 180, 255)
+                          ? GameVisuals.selectedCardGlow
                           : Colors.black.withOpacity(0.4),
                       blurRadius: isSelected ? 16 : 8,
                       offset: Offset(2, isSelected ? 8 : 4),
@@ -8220,15 +10406,10 @@ Widget build(BuildContext context) {
                       );
                     },
                     child: CardWidget(
-                      key: ValueKey<String>(
-                        cardValue == 'a' && _aceValueFromHandSwipe.containsKey(index)
-                            ? '${_aceValueFromHandSwipe[index]}'
-                            : cardValue,
-                      ),
-                      value: cardValue == 'a' && _aceValueFromHandSwipe.containsKey(index)
-                          ? '${_aceValueFromHandSwipe[index]}'
-                          : cardValue,
+                      key: ValueKey<String>(_handCardFace(cardValue, index)),
+                      value: _handCardFace(cardValue, index),
                       isJoker: cardValue == 'jkr',
+                      wearEquip: true,
                     ),
                   ),
                 ),
@@ -8242,6 +10423,23 @@ Widget build(BuildContext context) {
         ),
         ),
         ),
+      );
+      return _dealCard(
+        group: 'h',
+        index: index,
+        cardWidth: playerCardWidth,
+        tilt: index.isOdd ? 8 : -8,
+        back: GameVisuals.isTactile
+            ? SizedBox(
+                width: playerCardWidth,
+                height: playerCardHeight,
+                child: CardWidget(
+                  isCardBack: true,
+                  cardBackAsset: playerCardbackAssets[playerId] ?? CardWidget.defaultCardBackAsset,
+                ),
+              )
+            : null,
+        child: handCard,
       );
     }),
   ),
@@ -8279,18 +10477,17 @@ Widget build(BuildContext context) {
                                           height: prizeCardHeight,
                                           decoration: BoxDecoration(
                                             borderRadius: BorderRadius.circular(8),
-                                            boxShadow: [
-                                              BoxShadow(
-                                                color: Colors.black.withOpacity(0.4),
-                                                blurRadius: 8,
-                                                offset: const Offset(2, 4),
-                                                spreadRadius: 1,
-                                              ),
-                                            ],
+                                            boxShadow: GameVisuals.cardShadow,
                                           ),
-                                          child: CardWidget(
-                                            isCardBack: true,
-                                            cardBackAsset: playerCardbackAssets[playerId] ?? CardWidget.defaultCardBackAsset,
+                                          child: _dealCard(
+                                            group: 'mp',
+                                            index: index,
+                                            cardWidth: prizeCardWidth,
+                                            tilt: 8,
+                                            child: CardWidget(
+                                              isCardBack: true,
+                                              cardBackAsset: playerCardbackAssets[playerId] ?? CardWidget.defaultCardBackAsset,
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -8335,7 +10532,7 @@ Widget build(BuildContext context) {
                           Text(
                             '${multiplayerMatchWins[playerId] ?? 0}',
                             style: TextStyle(
-                              fontFamily: 'Balatro',
+                              fontFamily: GameVisuals.fontFamily,
                               fontSize: isMobile ? 13 : 15,
                               fontWeight: FontWeight.bold,
                               color: Colors.white.withOpacity(0.9),
@@ -8346,7 +10543,7 @@ Widget build(BuildContext context) {
                             child: Text(
                               playerNames[opponentId] ?? 'Opponent',
                               style: TextStyle(
-                                fontFamily: 'Balatro',
+                                fontFamily: GameVisuals.fontFamily,
                                 fontSize: isMobile ? 13 : 15,
                                 fontWeight: FontWeight.bold,
                                 color: Colors.white.withOpacity(0.95),
@@ -8356,7 +10553,7 @@ Widget build(BuildContext context) {
                           Text(
                             '${multiplayerMatchWins[opponentId] ?? 0}',
                             style: TextStyle(
-                              fontFamily: 'Balatro',
+                              fontFamily: GameVisuals.fontFamily,
                               fontSize: isMobile ? 13 : 15,
                               fontWeight: FontWeight.bold,
                               color: Colors.white.withOpacity(0.9),
@@ -8369,14 +10566,16 @@ Widget build(BuildContext context) {
                 ),
               ),
             if (isTutorialActive && currentTutorialStep < tutorialSteps.length)
-              _TutorialOverlay(
-                step: tutorialSteps[currentTutorialStep],
-                highlightRect: _getHighlightRect(),
-                onTapAnywhere: _handleTutorialTapAnywhere,
-                onSkipTutorial: _completeTutorial,
-                isMobile: isMobile,
-                showSkipButton: _tutorialShowSkipButton,
-                isTransitioning: _tutorialStepTransitioning,
+              Positioned.fill(
+                child: _TutorialOverlay(
+                  step: tutorialSteps[currentTutorialStep],
+                  highlightRect: _getHighlightRect(),
+                  onTapAnywhere: _handleTutorialTapAnywhere,
+                  onSkipTutorial: _completeTutorial,
+                  isMobile: isMobile,
+                  showSkipButton: _tutorialShowSkipButton,
+                  isTransitioning: _tutorialStepTransitioning,
+                ),
               ),
             if (gameOver && !_showNicknameDialogForHighScore)
               Positioned.fill(
@@ -8399,6 +10598,8 @@ Widget build(BuildContext context) {
                     } else if (gameMode == 'arcade') {
                       // Restart arcade mode
                       _startArcadeMode();
+                    } else if (gameMode == 'trials') {
+                      _beginTrial(keepStreak: true, rotateBackground: true);
                     } else {
                       setState(() {
                         _setupGame();
@@ -8415,20 +10616,50 @@ Widget build(BuildContext context) {
                   },
                 ),
               ),
-            if (showInitialOverlay && !isSearchingForGame && !waitingForOpponent)
+            if (showInitialOverlay && (!waitingForOpponent || isSearchingForGame))
   Positioned.fill(
     child: Container(
-      color: Colors.black.withOpacity(0.7),
-      child: Stack(
+      color: GameVisuals.homeScrim,
+      child: Listener(
+        // Full-screen so a fan swipe may begin anywhere; taps still reach buttons.
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: GameVisuals.isTactile
+            ? (e) => _tactileHomeHeroKey.currentState?.onFanPointerDown(e)
+            : null,
+        onPointerMove: GameVisuals.isTactile
+            ? (e) => _tactileHomeHeroKey.currentState?.onFanPointerMove(e)
+            : null,
+        onPointerUp: GameVisuals.isTactile
+            ? (e) => _tactileHomeHeroKey.currentState?.onFanPointerEnd(e)
+            : null,
+        onPointerCancel: GameVisuals.isTactile
+            ? (e) => _tactileHomeHeroKey.currentState?.onFanPointerEnd(e)
+            : null,
+        child: Stack(
         children: [
-          Center(
+          Padding(
+            padding: GameVisuals.isTactile
+                ? EdgeInsets.only(
+                    top: kTactileHomeTopReserve,
+                    bottom: tactileHomeCompact(context) ? kTactileHomeBottomReserve - 4 : kTactileHomeBottomReserve)
+                : EdgeInsets.zero,
+            child: Center(
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
+                if (GameVisuals.isTactile)
+                  Flexible(
+                    child: TactileHomeHero(
+                      key: _tactileHomeHeroKey,
+                      isMobile: isMobile,
+                      onFlipSound: playTapSound,
+                    ),
+                  ),
+                if (GameVisuals.isTactile) SizedBox(height: tactileHomeCompact(context) ? 2 : (isMobile ? 10 : 16)),
                 _LongPressGlowIcon(
                   icon: Icons.content_cut_sharp,
-                  size: 100,
-                  baseColor: Color.fromARGB(255, 77, 104, 255),
+                  size: GameVisuals.isTactile ? 44 : 100,
+                  baseColor: GameVisuals.homeAccent,
                   baseBlurRadius: 12,
                   secondaryShadow: false,
                   onLongPress: () {
@@ -8438,7 +10669,8 @@ Widget build(BuildContext context) {
                     });
                   },
                 ),
-                const SizedBox(height: 24),
+                if (!GameVisuals.isTactile) const SizedBox(height: 24),
+                if (!GameVisuals.isTactile)
                 const Text(
                   ' ',
                   style: TextStyle(
@@ -8450,10 +10682,32 @@ Widget build(BuildContext context) {
                     ],
                   ),
                 ),
-                SizedBox(height: isMobile ? 16 : 32),
+                SizedBox(height: GameVisuals.isTactile && tactileHomeCompact(context) ? 8 : (isMobile ? 16 : 32)),
+                if (GameVisuals.isTactile)
+                  TactileSlabButton(
+                    key: const ValueKey('tactile-home-play'),
+                    label: 'Play',
+                    width: TactileHomeButtonSpec.width(context, isMobile: isMobile),
+                    height: TactileHomeButtonSpec.primaryBody + TactileHomeButtonSpec.primaryDepth,
+                    fontSize: TactileHomeButtonSpec.primaryFont,
+                    depth: TactileHomeButtonSpec.primaryDepth,
+                    radius: TactileHomeButtonSpec.radius,
+                    outline: TactileHomeButtonSpec.outline,
+                    cssShine: true,
+                    letterSpacing: TactileHomeButtonSpec.letterSpacing,
+                    labelTopNudge: TactileHomeButtonSpec.labelTopNudge,
+                    color: GameVisuals.homePlayButton,
+                    onPressed: () {
+                      setState(() {
+                        showInitialOverlay = false;
+                      });
+                      _setupGame(rotateBackground: false);
+                    },
+                  )
+                else
                 ElevatedButton(
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: Color.fromARGB(255, 95, 77, 255),
+                    backgroundColor: GameVisuals.homePlayButton,
                     foregroundColor: Colors.white,
                     padding: const EdgeInsets.symmetric(
                       horizontal: 32,
@@ -8470,110 +10724,155 @@ Widget build(BuildContext context) {
                   child: const Text(
                     'Play',
                     style: TextStyle(
-                      fontFamily: 'Balatro',
+                      fontFamily: GameVisuals.fontFamily,
                       fontSize: 19,
                       fontWeight: FontWeight.bold,
                     ),
                   ),
                 ),
-                const SizedBox(height: 12),
-                GestureDetector(
-                  onTap: () {
-                    setState(() {
-                      showRules = !showRules;
-                    });
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 8,
-                    ),
+                if (GameVisuals.isTactile) ...[
+                  SizedBox(height: tactileHomeCompact(context) ? 8 : TactileHomeButtonSpec.gapPlayToRow),
+                  SizedBox(
+                    width: TactileHomeButtonSpec.width(context, isMobile: isMobile),
                     child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        SizedBox(width: 28),
-                        Text(
-                          'How to Play',
-                          style: TextStyle(
-                            color: const Color.fromARGB(
-                                192, 242, 244, 255),
-                            fontFamily: 'Balatro',
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
-                            decoration: TextDecoration.underline,
-                            decorationColor:
-                                const Color.fromARGB(180, 175, 182, 223)
-                                    .withOpacity(0.8),
+                        SizedBox(
+                          width: (TactileHomeButtonSpec.width(context, isMobile: isMobile) -
+                                  TactileHomeButtonSpec.rowGap) /
+                              2,
+                          child: TactileSlabButton(
+                            key: const ValueKey('tactile-home-versus'),
+                            label: 'Versus',
+                            color: TactilePalette.playLavender,
+                            textColor: TactilePalette.ink,
+                            height: TactileHomeButtonSpec.secondaryBody +
+                                TactileHomeButtonSpec.secondaryDepth,
+                            fontSize: TactileHomeButtonSpec.secondaryFont,
+                            depth: TactileHomeButtonSpec.secondaryDepth,
+                            radius: TactileHomeButtonSpec.radius,
+                            outline: TactileHomeButtonSpec.outline,
+                            cssShine: true,
+                            letterSpacing: TactileHomeButtonSpec.letterSpacing,
+                            labelTopNudge: TactileHomeButtonSpec.labelTopNudge,
+                            horizontalPadding: 8,
+                            // Same Vs flow the classic top-left chip opens.
+                            onPressed: _showGameModeSelection,
                           ),
                         ),
-                        const SizedBox(width: 8),
-                        Icon(
-                          showRules
-                              ? Icons.expand_less
-                              : Icons.expand_more,
-                          color: Color.fromARGB(182, 77, 104, 255),
-                          size: 20,
+                        SizedBox(
+                          width: (TactileHomeButtonSpec.width(context, isMobile: isMobile) -
+                                  TactileHomeButtonSpec.rowGap) /
+                              2,
+                          child: TactileSlabButton(
+                            key: const ValueKey('tactile-home-arcade'),
+                            label: 'Arcade',
+                            color: TactilePalette.sky,
+                            textColor: TactilePalette.ink,
+                            height: TactileHomeButtonSpec.secondaryBody +
+                                TactileHomeButtonSpec.secondaryDepth,
+                            fontSize: TactileHomeButtonSpec.secondaryFont,
+                            depth: TactileHomeButtonSpec.secondaryDepth,
+                            radius: TactileHomeButtonSpec.radius,
+                            outline: TactileHomeButtonSpec.outline,
+                            cssShine: true,
+                            letterSpacing: TactileHomeButtonSpec.letterSpacing,
+                            labelTopNudge: TactileHomeButtonSpec.labelTopNudge,
+                            horizontalPadding: 8,
+                            // Same Arcade start as the long-press on the scissors.
+                            onPressed: _startArcadeMode,
+                          ),
                         ),
                       ],
                     ),
                   ),
-                ),
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 300),
-                  curve: Curves.easeInOut,
-                  height: showRules ? null : 0,
-                  child: showRules
-                      ? Container(
-                          constraints: BoxConstraints(
-                            maxWidth: isMobile ? 300 : 400,
+                  SizedBox(height: tactileHomeCompact(context) ? 8 : TactileHomeButtonSpec.gapPlayToRow),
+                  SizedBox(
+                    width: TactileHomeButtonSpec.width(context, isMobile: isMobile),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        SizedBox(
+                          width: (TactileHomeButtonSpec.width(context, isMobile: isMobile) -
+                                  TactileHomeButtonSpec.rowGap) /
+                              2,
+                          child: TactileSlabButton(
+                            key: const ValueKey('tactile-home-trials'),
+                            label: 'Trials',
+                            color: TactilePalette.trialsViolet,
+                            textColor: TactilePalette.ink,
+                            height: TactileHomeButtonSpec.secondaryBody +
+                                TactileHomeButtonSpec.secondaryDepth,
+                            fontSize: TactileHomeButtonSpec.secondaryFont,
+                            depth: TactileHomeButtonSpec.secondaryDepth,
+                            radius: TactileHomeButtonSpec.radius,
+                            outline: TactileHomeButtonSpec.outline,
+                            cssShine: true,
+                            letterSpacing: TactileHomeButtonSpec.letterSpacing,
+                            labelTopNudge: TactileHomeButtonSpec.labelTopNudge,
+                            horizontalPadding: 8,
+                            onPressed: () => _beginTrial(keepStreak: false),
                           ),
-                          padding: const EdgeInsets.all(16),
-                          margin: const EdgeInsets.symmetric(
-                              horizontal: 20),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withOpacity(0.3),
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(
-                              color: const Color.fromARGB(
-                                      255, 87, 111, 251)
-                                  .withOpacity(0.3),
-                              width: 1,
-                            ),
+                        ),
+                        SizedBox(
+                          width: (TactileHomeButtonSpec.width(context, isMobile: isMobile) -
+                                  TactileHomeButtonSpec.rowGap) /
+                              2,
+                          child: TactileSlabButton(
+                            key: const ValueKey('tactile-home-unlocks'),
+                            label: 'Unlocks',
+                            color: TactilePalette.unlocksBlue,
+                            textColor: TactilePalette.ink,
+                            height: TactileHomeButtonSpec.secondaryBody +
+                                TactileHomeButtonSpec.secondaryDepth,
+                            fontSize: TactileHomeButtonSpec.secondaryFont,
+                            depth: TactileHomeButtonSpec.secondaryDepth,
+                            radius: TactileHomeButtonSpec.radius,
+                            outline: TactileHomeButtonSpec.outline,
+                            cssShine: true,
+                            letterSpacing: TactileHomeButtonSpec.letterSpacing,
+                            labelTopNudge: TactileHomeButtonSpec.labelTopNudge,
+                            horizontalPadding: 8,
+                            onPressed: () => setState(() => showUnlocks = true),
                           ),
-                          child: Column(
-                            crossAxisAlignment:
-                                CrossAxisAlignment.start,
-                            children: [
-                                _buildRuleItem(
-                                  'Take turns playing card(s)'),
-                                const SizedBox(height: 12),
-                                _buildRuleItem(
-                                  'Try to double or halve the last played card'),
-                                const SizedBox(height: 12),
-                                _buildRuleItem(
-                                  '+ or - cards for strategic plays'),
-                                const SizedBox(height: 12),
-                                _buildRuleItemWithAction('Play Tutorial', () {
-                                  setState(() => showInitialOverlay = false);
-                                  _initializeTutorial();
-                                }),
-                                const SizedBox(height: 12),
-                            ],
-                          ),
-                        )
-                      : const SizedBox.shrink(),
-                ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                SizedBox(height: GameVisuals.isTactile && tactileHomeCompact(context) ? 0 : 12),
+                if (!GameVisuals.isTactile) ...[
+                  _buildHowToPlayLink(),
+                  _buildRulesPanel(isMobile: isMobile),
+                ],
               ],
             ),
           ),
+          ),
           // High score display in bottom-right
+          if (!GameVisuals.isTactile)
           Positioned(
             bottom: isMobile ? 30 : 40,
             right: isMobile ? 17 : 32,
             child: buildHighScore(isMobile: isMobile),
           ),
+          // Tactile: How to Play at the bottom. The best streak lives in Settings.
+          if (GameVisuals.isTactile)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: isMobile ? 26 : 40,
+              child: Column(
+                key: const ValueKey('tactile-home-howto'),
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _buildRulesPanel(isMobile: isMobile),
+                  _buildHowToPlayLink(),
+                ],
+              ),
+            ),
         ],
+        ),
       ),
     ),
   ),
@@ -8581,7 +10880,22 @@ Widget build(BuildContext context) {
               buildRoomSelectionOverlay(isMobile: isMobile),
             if (showCreateRoom) buildCreateRoomOverlay(isMobile: isMobile),
             if (showJoinRoom) buildJoinRoomOverlay(isMobile: isMobile),
-            if (gameMode == 'ai' && !isTutorialActive)
+            if (GameVisuals.isTactile && gameMode == 'ai' && !isTutorialActive)
+              Positioned(
+                // Keyed so this slot survives the home overlay leaving the
+                // stack. Without it the shrink starts already finished.
+                key: const ValueKey('tactile-difficulty-slot'),
+                // Same corner as the Settings slab. In a match the slab shrinks
+                // toward this corner so it stays out of the way.
+                top: isMobile ? 18 : 28,
+                right: isMobile ? 20 : 30,
+                child: _MatchDifficultyScale(
+                  shrunk: !showInitialOverlay,
+                  value: aiDifficulty,
+                  onChanged: (v) => setState(() => aiDifficulty = v),
+                ),
+              ),
+            if (!GameVisuals.isTactile && gameMode == 'ai' && !isTutorialActive)
               Positioned(
                 top: isMobile ? 20 : 30,
                 right: isMobile ? 15 : 30,
@@ -8590,13 +10904,42 @@ Widget build(BuildContext context) {
                   child: buildDifficultySelector(isMobile: isMobile),
                 ),
               ),
+            if (GameVisuals.isTactile && gameMode == 'trials' && _trial != null && !showInitialOverlay && !isTutorialActive)
+              Positioned(
+                top: isMobile ? 18 : 28,
+                right: isMobile ? 20 : 30,
+                child: _buildTrialChip(),
+              ),
           // Settings icon (only on initial overlay)
-          if (showInitialOverlay)
+          if (showInitialOverlay && GameVisuals.isTactile)
+            Positioned(
+              top: isMobile ? 18 : 28,
+              left: isMobile ? 20 : 30,
+              child: AnimatedScale(
+                scale: (showSettings || showLeaderboard) ? 0.0 : 1.0,
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeIn,
+                alignment: Alignment.center,
+                child: TactileIconSlab(
+                  key: const ValueKey('tactile-home-settings'),
+                  mark: '&',
+                  tooltip: 'Settings',
+                  onPressed: (showSettings || showLeaderboard)
+                      ? null
+                      : () {
+                          setState(() {
+                            showSettings = true;
+                          });
+                        },
+                ),
+              ),
+            ),
+          if (showInitialOverlay && !GameVisuals.isTactile)
             Positioned(
               bottom: isMobile ? 18 : 28,
               left: isMobile ? 15 : 30,
               child: AnimatedScale(
-                scale: showSettings ? 0.0 : 1.0,
+                scale: (showSettings || showLeaderboard) ? 0.0 : 1.0,
                 duration: const Duration(milliseconds: 180),
                 curve: Curves.easeIn,
                 alignment: Alignment.center,
@@ -8612,25 +10955,28 @@ Widget build(BuildContext context) {
                     ],
                   ),
                   iconSize: 20,
-                  color: const Color.fromARGB(255, 0, 195, 255),
+                  color: GameVisuals.settingsIconColor,
                   tooltip: 'Settings',
-                  onPressed: showSettings ? null : () {
-                    setState(() {
-                      showSettings = true;
-                    });
-                  },
+                  onPressed: (showSettings || showLeaderboard)
+                      ? null
+                      : () {
+                          setState(() {
+                            showSettings = true;
+                          });
+                        },
                   padding: EdgeInsets.zero,
                   constraints: const BoxConstraints(),
                 ),
               ),
             ),
 
+          if (showUnlocks && showInitialOverlay) _buildUnlocksPage(isMobile),
           // Settings / Leaderboard modal (unified for scale animation)
           if (showSettings || showLeaderboard)
             Positioned.fill(
               child: _ScaleInOverlay(
                 child: Container(
-                  color: Colors.transparent,
+                  color: GameVisuals.isTactile ? GameVisuals.homeScrim : Colors.transparent,
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
@@ -8642,92 +10988,57 @@ Widget build(BuildContext context) {
                           ),
                         ),
                       Center(
-                        child: AnimatedSize(
-                          duration: const Duration(milliseconds: 350),
-                          curve: Curves.easeInOut,
-                          alignment: Alignment.center,
-                          child: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 350),
-                      switchInCurve: Curves.easeOut,
-                      switchOutCurve: Curves.easeIn,
-                      transitionBuilder: (Widget child, Animation<double> animation) {
-                        return ScaleTransition(
-                          scale: Tween<double>(begin: 0.95, end: 1.0).animate(
-                            CurvedAnimation(parent: animation, curve: Curves.easeOut),
-                          ),
-                          child: child,
-                        );
-                      },
-                      child: showSettings
-                          ? Container(
+                        child: showSettings
+                          ? KeyedSubtree(
                               key: const ValueKey<String>('settings'),
-                              width: isMobile ? 320 : 420,
-                              padding: const EdgeInsets.all(16),
-                              decoration: BoxDecoration(
-                                color: Colors.grey[900],
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(color: Colors.white12),
-                              ),
-                              child: Column(
+                              child: _settingsShell(
+                                isMobile: isMobile,
+                                footer: GameVisuals.isTactile
+                                    ? TactileSlabButton(
+                                        key: const ValueKey('tactile-settings-save'),
+                                        label: 'Save',
+                                        onPressed: () => setState(() => showSettings = false),
+                                        color: TactilePalette.playSeafoam,
+                                        textColor: TactilePalette.ink,
+                                        height: 48,
+                                        fontSize: 18,
+                                        depth: 6,
+                                        radius: 16,
+                                        outline: 3,
+                                        cssShine: true,
+                                        width: 160,
+                                      )
+                                    : null,
+                                child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                         Text(
                           'Settings',
                           style: TextStyle(
-                            fontFamily: 'Balatro',
-                            fontSize: 18,
+                            fontFamily: GameVisuals.fontFamily,
+                            fontSize: 22,
                             fontWeight: FontWeight.bold,
-                            color: Colors.white,
+                            color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
                           ),
                         ),
                         const SizedBox(height: 16),
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceAround,
                           children: [
-                            Column(
+                            Flexible(child: Column(
                               children: [
-                                Text(
-                                  'Total wins:',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontFamily: 'Balatro',
-                                    fontSize: 12,
-                                  ),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '$totalWins',
-                                  style: const TextStyle(
-                                    color: Colors.blueAccent,
-                                    fontFamily: 'Balatro',
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
+                                _settingsStat('Sharp Wins:', '$totalWins'),
+                                const SizedBox(height: 8),
+                                _settingsStat('Trial Wins:', '$trialWins'),
                               ],
-                            ),
-                            Column(
+                            )),
+                            Flexible(child: Column(
                               children: [
-                                Text(
-                                  'Best Streak:',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontFamily: 'Balatro',
-                                    fontSize: 12,
-                                  ),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '$highScore',
-                                  style: const TextStyle(
-                                    color: Colors.blueAccent,
-                                    fontFamily: 'Balatro',
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
+                                _settingsStat('Sharp Streak:', '$highScore'),
+                                const SizedBox(height: 8),
+                                _settingsStat('Trial Streak:', '$trialBestStreak'),
                               ],
-                            ),
+                            )),
                           ],
                         ),
                         const SizedBox(height: 10),
@@ -8737,34 +11048,30 @@ Widget build(BuildContext context) {
                             children: [
                               Text(
                                 'High Score:',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontFamily: 'Balatro',
+                                style: TextStyle(
+                                  color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
+                                  fontFamily: GameVisuals.fontFamily,
                                   fontSize: 12,
                                 ),
                               ),
                               const SizedBox(height: 4),
-                              _OscillatingHighScoreText(value: arcadeHighScore),
+                              _OscillatingHighScoreText(value: arcadeHighScore, color: GameVisuals.isTactile ? TactilePalette.sky : Colors.blueAccent),
                             ],
                           ),
                         ),
                         const SizedBox(height: 8),
                         TextButton(
-                          onPressed: () {
-                            setState(() {
-                              showSettings = false;
-                              showLeaderboard = true;
-                            });
-                          },
-                          child: const Text(
+                          onPressed: _openLeaderboardFromSettings,
+                          child: Text(
                             '> Leaderboard <',
                             style: TextStyle(
-                              color: Colors.white70,
-                              fontFamily: 'Balatro',
+                              color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white70,
+                              fontFamily: GameVisuals.fontFamily,
                               fontSize: 12,
                             ),
                           ),
                         ),
+                        if (GameVisuals.isTactile) ..._buildTactileSettingsControls() else ...[
                         const SizedBox(height: 16),
                         CheckboxListTile(
                           value: volumeEnabled,
@@ -8777,10 +11084,10 @@ Widget build(BuildContext context) {
                           },
                           title: Text(
                             'Volume',
-                            style: const TextStyle(color: Colors.white, fontFamily: 'Balatro'),
+                            style: TextStyle(color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white, fontFamily: GameVisuals.fontFamily),
                           ),
                           controlAffinity: ListTileControlAffinity.trailing,
-                          activeColor: Colors.blueAccent,
+                          activeColor: GameVisuals.isTactile ? TactilePalette.sky : Colors.blueAccent,
                         ),
                         const SizedBox(height: 8),
                         // Default Difficulty selection row
@@ -8789,24 +11096,27 @@ Widget build(BuildContext context) {
                           children: [
                             Text(
                               'Difficulty:',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontFamily: 'Balatro',
+                              style: TextStyle(
+                                color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
+                                fontFamily: GameVisuals.fontFamily,
                                 fontSize: 14,
                               ),
                             ),
-                            DropdownButton<int>(
+                            Flexible(
+                              child: Align(
+                                alignment: Alignment.centerRight,
+                                child: DropdownButton<int>(
                               value: defaultAiDifficulty,
-                              dropdownColor: Colors.grey[900],
+                              dropdownColor: GameVisuals.isTactile ? TactilePalette.cream : Colors.grey[900],
                               underline: const SizedBox.shrink(),
                               items: [
                                 DropdownMenuItem(
                                   value: 1,
                                   child: Text(
                                     'Dull',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontFamily: 'Balatro',
+                                    style: TextStyle(
+                                      color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
+                                      fontFamily: GameVisuals.fontFamily,
                                     ),
                                   ),
                                 ),
@@ -8814,9 +11124,9 @@ Widget build(BuildContext context) {
                                   value: 2,
                                   child: Text(
                                     'Keen',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontFamily: 'Balatro',
+                                    style: TextStyle(
+                                      color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
+                                      fontFamily: GameVisuals.fontFamily,
                                     ),
                                   ),
                                 ),
@@ -8824,9 +11134,9 @@ Widget build(BuildContext context) {
                                   value: 3,
                                   child: Text(
                                     'Sharp',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontFamily: 'Balatro',
+                                    style: TextStyle(
+                                      color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
+                                      fontFamily: GameVisuals.fontFamily,
                                     ),
                                   ),
                                 ),
@@ -8840,6 +11150,8 @@ Widget build(BuildContext context) {
                                 await _saveDefaultDifficulty();
                               },
                             ),
+                              ),
+                            ),
                           ],
                         ),
                         const SizedBox(height: 8),
@@ -8848,108 +11160,76 @@ Widget build(BuildContext context) {
                           children: [
                             Text(
                               'Cardback:',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontFamily: 'Balatro',
+                              style: TextStyle(
+                                color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
+                                fontFamily: GameVisuals.fontFamily,
                                 fontSize: 14,
                               ),
                             ),
-                            DropdownButton<String>(
+                            Flexible(
+                              child: Align(
+                                alignment: Alignment.centerRight,
+                                child: DropdownButton<String>(
                               value: cardbackChoice,
-                              dropdownColor: Colors.grey[900],
+                              dropdownColor: GameVisuals.isTactile ? TactilePalette.cream : Colors.grey[900],
                               underline: const SizedBox.shrink(),
                               selectedItemBuilder: (context) {
-                                return ['Diamond', 'Onyx', 'Amber', 'Amethyst', 'Opal']
-                                    .map((name) => Align(
-                                          alignment: Alignment.centerRight,
-                                          child: Text(
-                                            name,
-                                            style: const TextStyle(
-                                              color: Colors.white,
-                                              fontFamily: 'Balatro',
-                                            ),
-                                          ),
-                                        ))
-                                    .toList();
-                              },
-                              items: ['Diamond', 'Onyx', 'Amber', 'Amethyst', 'Opal']
-                                  .map((name) {
-                                    final locked = (name == 'Opal' && !unlockedOpal) || (name == 'Amethyst' && !unlockedAmethyst) || (name == 'Amber' && !unlockedAmber) || (name == 'Onyx' && !unlockedOnyx);
-                                    return DropdownMenuItem(
-                                      value: name,
-                                      child: Align(
-                                        alignment: Alignment.centerRight,
-                                        child: locked
-                                            ? Row(
-                                                mainAxisSize: MainAxisSize.min,
-                                                mainAxisAlignment: MainAxisAlignment.end,
-                                                children: [
-                                                  Text(
-                                                    name,
-                                                    style: const TextStyle(
-                                                      color: Colors.grey,
-                                                      fontFamily: 'Balatro',
-                                                    ),
-                                                  ),
-                                                  const SizedBox(width: 6),
-                                                  const Icon(
-                                                    Icons.lock,
-                                                    size: 14,
-                                                    color: Colors.grey,
-                                                  ),
-                                                ],
-                                              )
-                                            : Text(
-                                                name,
-                                                style: const TextStyle(
-                                                  color: Colors.white,
-                                                  fontFamily: 'Balatro',
-                                                ),
-                                              ),
+                                return [
+                                  for (final option in kCardbackOptions)
+                                    Align(
+                                      alignment: Alignment.centerRight,
+                                      child: Text(
+                                        option.name,
+                                        style: TextStyle(
+                                          color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
+                                          fontFamily: GameVisuals.fontFamily,
+                                        ),
                                       ),
-                                    );
-                                  })
-                                  .toList(),
+                                    ),
+                                ];
+                              },
+                              items: [
+                                for (final option in kCardbackOptions)
+                                  DropdownMenuItem(
+                                    value: option.name,
+                                    child: Align(
+                                      alignment: Alignment.centerRight,
+                                      child: !cardbackUnlocked(option.name)
+                                          ? Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              mainAxisAlignment: MainAxisAlignment.end,
+                                              children: [
+                                                Text(
+                                                  option.name,
+                                                  style: TextStyle(
+                                                    color: GameVisuals.isTactile ? TactilePalette.ink.withValues(alpha: 0.45) : Colors.grey,
+                                                    fontFamily: GameVisuals.fontFamily,
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 6),
+                                                Icon(
+                                                  Icons.lock,
+                                                  size: 14,
+                                                  color: GameVisuals.isTactile ? TactilePalette.ink.withValues(alpha: 0.45) : Colors.grey,
+                                                ),
+                                              ],
+                                            )
+                                          : Text(
+                                              option.name,
+                                              style: TextStyle(
+                                                color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
+                                                fontFamily: GameVisuals.fontFamily,
+                                              ),
+                                            ),
+                                    ),
+                                  ),
+                              ],
                               onChanged: (v) async {
                                 if (v == null) return;
-                                // Prevent selecting locked options
-                                if (v == 'Opal' && !unlockedOpal) {
-                                  _showCardbackLockedSnackBar('Reach a 10 winstreak to unlock.');
-                                  return;
-                                }
-                                if (v == 'Amethyst' && !unlockedAmethyst) {
-                                  _showCardbackLockedSnackBar('Reach a 7 winstreak to unlock.');
-                                  return;
-                                }
-                                if (v == 'Amber' && !unlockedAmber) {
-                                  _showCardbackLockedSnackBar('Reach a 5 winstreak to unlock.');
-                                  return;
-                                }
-                                if (v == 'Onyx' && !unlockedOnyx) {
-                                  _showCardbackLockedSnackBar('Reach a 3 winstreak to unlock.');
-                                  return;
-                                }
-                                setState(() {
-                                  cardbackChoice = v;
-                                  if (v == 'Opal') {
-                                    selectedCardback = 'cardback5';
-                                    CardWidget.defaultCardBackAsset = 'assets/images/cardback5.png';
-                                  } else if (v == 'Amethyst') {
-                                    selectedCardback = 'cardback4';
-                                    CardWidget.defaultCardBackAsset = 'assets/images/cardback4.png';
-                                  } else if (v == 'Amber') {
-                                    selectedCardback = 'cardback3';
-                                    CardWidget.defaultCardBackAsset = 'assets/images/cardback3.png';
-                                  } else if (v == 'Onyx') {
-                                    selectedCardback = 'cardback2';
-                                    CardWidget.defaultCardBackAsset = 'assets/images/cardback2.png';
-                                  } else {
-                                    selectedCardback = 'cardback';
-                                    CardWidget.defaultCardBackAsset = 'assets/images/cardback.png';
-                                  }
-                                });
-                                await _saveCardbackChoice();
+                                await _selectCardback(v);
                               },
+                            ),
+                              ),
                             ),
                           ],
                         ),
@@ -8965,11 +11245,11 @@ Widget build(BuildContext context) {
                               );
                             } catch (e) {}
                           },
-                          label: const Text(
+                          label: Text(
                             'Player Guide',
                             style: TextStyle(
-                              color: Colors.white70,
-                              fontFamily: 'Balatro',
+                              color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white70,
+                              fontFamily: GameVisuals.fontFamily,
                               fontSize: 12,
                             ),
                           ),
@@ -8991,51 +11271,55 @@ Widget build(BuildContext context) {
                               }
                             }
                           },
-                          child: const Text(
+                          child: Text(
                             'Set Name',
                             style: TextStyle(
-                              color: Colors.white70,
-                              fontFamily: 'Balatro',
+                              color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white70,
+                              fontFamily: GameVisuals.fontFamily,
                               fontSize: 12,
                             ),
                           ),
                         ),
-                        const SizedBox(height: 8),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            IconButton(
-                              onPressed: () {
-                                setState(() {
-                                  showSettings = false;
-                                });
-                              },
-                              icon: const Icon(Icons.save),
-                              color: Colors.white,
-                              tooltip: 'Save',
-                            ),
-                          ],
-                        )
+                        ],
+                        if (!GameVisuals.isTactile) ...[
+                          const SizedBox(height: 8),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              IconButton(
+                                onPressed: () {
+                                  setState(() {
+                                    showSettings = false;
+                                  });
+                                },
+                                icon: const Icon(Icons.save),
+                                color: Colors.white,
+                                tooltip: 'Save',
+                              ),
+                            ],
+                          ),
+                        ],
                       ],
                     ),
-                  )
+                  ),
+                )
                 : KeyedSubtree(
                     key: const ValueKey<String>('leaderboard'),
                     child: _LeaderboardModal(
                       isMobile: isMobile,
+                      initialEntries: _leaderboardEntries,
                       onClose: () => setState(() => showLeaderboard = false),
                       fetchLeaderboard: _fetchLeaderboard,
+                      playerName: arcadePlayerNickname,
                     ),
                   ),
-                    ),
-                  ),
-                ),
+                      ),
                 ],
               ),
               ),
             ),
             ),
-            if (showInitialOverlay)
+            if (showInitialOverlay && !GameVisuals.isTactile)
               Positioned(
                 top: isMobile ? 20 : 30,
                 left: isMobile ? 15 : 30,
@@ -9053,6 +11337,8 @@ Widget build(BuildContext context) {
                   ),
                 ),
               ),
+            if (_trialsBriefing && _trial != null && !showInitialOverlay)
+              _buildTrialsBriefing(isMobile),
             // Persistent Exit button (visible except when on initial overlay or tutorial)
 if (!showInitialOverlay && !isTutorialActive)
   Positioned(
@@ -9079,7 +11365,7 @@ if (!showInitialOverlay && !isTutorialActive)
       splashRadius: isMobile ? 16 : 18,
     ),
   ),
-            if ((gameMode == 'ai' || gameMode == 'human') && !showInitialOverlay)
+            if ((gameMode == 'ai' || gameMode == 'human' || gameMode == 'trials') && !showInitialOverlay)
   Positioned(
     bottom: isMobile ? 30 : 40,
     right: isMobile ? 17 : 32,
@@ -9191,7 +11477,7 @@ if (!showInitialOverlay && !isTutorialActive)
               color: Colors.white.withOpacity(0.9),
               fontSize: 14,
               height: 1.4,
-              fontFamily: 'Balatro',
+              fontFamily: GameVisuals.fontFamily,
             ),
           ),
         ),
@@ -9232,7 +11518,7 @@ Widget _buildRuleItemWithLink(String text, String url) {
               color: const Color.fromARGB(255, 100, 181, 246),
               fontSize: 14,
               height: 1.4,
-              fontFamily: 'Balatro',
+              fontFamily: GameVisuals.fontFamily,
               decoration: TextDecoration.underline,
             ),
           ),
@@ -9264,7 +11550,7 @@ Widget _buildRuleItemWithAction(String text, VoidCallback onTap) {
               color: const Color.fromARGB(255, 100, 181, 246),
               fontSize: 14,
               height: 1.4,
-              fontFamily: 'Balatro',
+              fontFamily: GameVisuals.fontFamily,
               decoration: TextDecoration.underline,
             ),
           ),
@@ -9278,8 +11564,9 @@ Widget _buildRuleItemWithAction(String text, VoidCallback onTap) {
 /// only when the value is >= 8000; otherwise uses static blueAccent.
 class _OscillatingHighScoreText extends StatefulWidget {
   final int value;
+  final Color color;
 
-  const _OscillatingHighScoreText({required this.value});
+  const _OscillatingHighScoreText({required this.value, this.color = Colors.blueAccent});
 
   @override
   State<_OscillatingHighScoreText> createState() => _OscillatingHighScoreTextState();
@@ -9303,7 +11590,7 @@ class _OscillatingHighScoreTextState extends State<_OscillatingHighScoreText>
       duration: const Duration(milliseconds: 1200),
     );
     _colorAnimation = ColorTween(
-      begin: Colors.blueAccent,
+      begin: widget.color,
       end: _vibrantPurple,
     ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeInOut));
     if (_shouldOscillate) _controller.repeat(reverse: true);
@@ -9333,9 +11620,9 @@ class _OscillatingHighScoreTextState extends State<_OscillatingHighScoreText>
     if (!_shouldOscillate) {
       return Text(
         '${widget.value}',
-        style: const TextStyle(
-          color: Colors.blueAccent,
-          fontFamily: 'Balatro',
+        style: TextStyle(
+          color: widget.color,
+          fontFamily: GameVisuals.fontFamily,
           fontSize: 16,
           fontWeight: FontWeight.bold,
         ),
@@ -9347,8 +11634,8 @@ class _OscillatingHighScoreTextState extends State<_OscillatingHighScoreText>
         return Text(
           '${widget.value}',
           style: TextStyle(
-            color: _colorAnimation.value ?? Colors.blueAccent,
-            fontFamily: 'Balatro',
+            color: _colorAnimation.value ?? widget.color,
+            fontFamily: GameVisuals.fontFamily,
             fontSize: 16,
             fontWeight: FontWeight.bold,
           ),
@@ -9440,7 +11727,7 @@ class _AnalogPaperTimerState extends State<AnalogPaperTimer>
                 child: AnimatedDefaultTextStyle(
                   duration: const Duration(milliseconds: 200),
                   style: TextStyle(
-                    fontFamily: 'Balatro',
+                    fontFamily: GameVisuals.fontFamily,
                     fontSize: widget.size * 0.30,
                     color: isUrgent 
                         ? const Color.fromARGB(255, 200, 60, 60)
@@ -9596,14 +11883,7 @@ class _AnimatedPrizeCardItemState extends State<_AnimatedPrizeCardItem>
                   height: widget.isMobile ? 77 : (widget.isTablet ? 77 : 98),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(8),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withOpacity(0.4),
-                        blurRadius: 8,
-                        offset: const Offset(2, 4),
-                        spreadRadius: 1,
-                      ),
-                    ],
+                    boxShadow: GameVisuals.cardShadow,
                   ),
                   child: CardWidget(
                     isCardBack: true,
@@ -9733,21 +12013,16 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(8),
           border: Border.all(
-            color: const Color.fromARGB(100, 134, 158, 255),
+            color: GameVisuals.modifierDisabledBorder,
             width: 2,
           ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withOpacity(0.4),
-              blurRadius: 8,
-              offset: const Offset(2, 4),
-              spreadRadius: 1,
-            ),
-          ],
+          boxShadow: GameVisuals.cardShadow,
         ),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(6),
-          child: Image.asset(
+          child: GameVisuals.isTactile
+              ? TactileCardBack(asset: widget.cardBackAsset ?? CardWidget.defaultCardBackAsset)
+              : Image.asset(
             widget.cardBackAsset ?? CardWidget.defaultCardBackAsset,
             fit: BoxFit.cover,
             width: double.infinity,
@@ -9764,10 +12039,10 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
     Color borderColor = widget.used
         ? Colors.grey[600]!
         : (widget.isSelected
-            ? const Color.fromARGB(247, 0, 255, 229)
+            ? GameVisuals.modifierSelectedBorder
             : (isDisabled
-                ? const Color.fromARGB(100, 134, 158, 255)
-                : const Color.fromARGB(255, 134, 158, 255)));
+                ? GameVisuals.modifierDisabledBorder
+                : GameVisuals.modifierBorder));
 
     // Raw image when active — do NOT use ColorFilter.mode(transparent, multiply) as a
     // "no-op": multiply×transparent is undefined; Impeller/Vulkan on some GPUs (e.g. Pixel 10)
@@ -9814,6 +12089,10 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
       );
     }
 
+    if (GameVisuals.isTactile) {
+      faceImage = TactileModifierFace(type: widget.modifierType, used: widget.used);
+    }
+
     final card = Container(
       width: widget.isSmallPhone ? 40 : (widget.isMobile ? 50 : 60),
       height: widget.isSmallPhone ? 56 : (widget.isMobile ? 70 : 84),
@@ -9823,14 +12102,7 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
           color: borderColor,
           width: widget.isSelected ? 3 : 2,
         ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.4),
-            blurRadius: 8,
-            offset: const Offset(2, 4),
-            spreadRadius: 1,
-          ),
-        ],
+        boxShadow: GameVisuals.cardShadow,
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(6),
@@ -9879,6 +12151,18 @@ class _NicknameEntryDialogState extends State<_NicknameEntryDialog> {
   late TextEditingController _controller;
   static const _cyan = Color(0xFF00D9FF);
 
+  /// Name rules, shared by both themes: A-Z, 0-9 and space, uppercased, 6 max.
+  static final List<TextInputFormatter> _formatters = [
+    FilteringTextInputFormatter.allow(RegExp(r'[A-Za-z0-9 ]')),
+    TextInputFormatter.withFunction((old, new_) {
+      final t = new_.text.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9 ]'), '');
+      return TextEditingValue(
+        text: t.substring(0, t.length.clamp(0, 6)),
+        selection: TextSelection.collapsed(offset: t.length.clamp(0, 6)),
+      );
+    }),
+  ];
+
   @override
   void initState() {
     super.initState();
@@ -9899,6 +12183,18 @@ class _NicknameEntryDialogState extends State<_NicknameEntryDialog> {
     final text = raw.substring(0, raw.length.clamp(0, 6));
     final isValid = text.length >= 1 && text.length <= 6;
 
+    if (GameVisuals.isTactile) {
+      return TactileNameDialog(
+        title: widget.isEditing ? 'Edit Name' : 'New High Score!',
+        controller: _controller,
+        inputFormatters: _formatters,
+        isValid: isValid,
+        onChanged: (_) => setState(() {}),
+        onCancel: () => Navigator.of(context).pop(null),
+        onOk: () => Navigator.of(context).pop(text.trim().isEmpty ? null : text.trim()),
+      );
+    }
+
     return Dialog(
       backgroundColor: Colors.transparent,
       child: Container(
@@ -9914,7 +12210,7 @@ class _NicknameEntryDialogState extends State<_NicknameEntryDialog> {
             Text(
               widget.isEditing ? 'Edit Name' : 'New High Score!',
               style: const TextStyle(
-                fontFamily: 'Balatro',
+                fontFamily: GameVisuals.fontFamily,
                 fontSize: 18,
                 fontWeight: FontWeight.bold,
                 color: _cyan,
@@ -9927,13 +12223,13 @@ class _NicknameEntryDialogState extends State<_NicknameEntryDialog> {
               maxLength: 6,
               textCapitalization: TextCapitalization.characters,
               style: const TextStyle(
-                fontFamily: 'Balatro',
+                fontFamily: GameVisuals.fontFamily,
                 fontSize: 20,
                 color: Colors.white,
               ),
               decoration: InputDecoration(
                 hintText: 'Enter Name',
-                hintStyle: TextStyle(color: Colors.grey[500], fontFamily: 'Balatro'),
+                hintStyle: TextStyle(color: Colors.grey[500], fontFamily: GameVisuals.fontFamily),
                 counterText: '',
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(8),
@@ -9948,16 +12244,7 @@ class _NicknameEntryDialogState extends State<_NicknameEntryDialog> {
                   borderSide: const BorderSide(color: _cyan, width: 2),
                 ),
               ),
-              inputFormatters: [
-                FilteringTextInputFormatter.allow(RegExp(r'[A-Za-z0-9 ]')),
-                TextInputFormatter.withFunction((old, new_) {
-                  final t = new_.text.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9 ]'), '');
-                  return TextEditingValue(
-                    text: t.substring(0, t.length.clamp(0, 6)),
-                    selection: TextSelection.collapsed(offset: t.length.clamp(0, 6)),
-                  );
-                }),
-              ],
+              inputFormatters: _formatters,
               onChanged: (_) => setState(() {}),
             ),
             const SizedBox(height: 20),
@@ -9969,7 +12256,7 @@ class _NicknameEntryDialogState extends State<_NicknameEntryDialog> {
                   style: TextButton.styleFrom(
                     foregroundColor: Colors.white70,
                   ),
-                  child: const Text('Cancel', style: TextStyle(fontFamily: 'Balatro')),
+                  child: const Text('Cancel', style: TextStyle(fontFamily: GameVisuals.fontFamily)),
                 ),
                 const SizedBox(width: 16),
                 ElevatedButton(
@@ -9981,13 +12268,72 @@ class _NicknameEntryDialogState extends State<_NicknameEntryDialog> {
                     foregroundColor: Colors.black,
                     disabledBackgroundColor: Colors.grey[700],
                   ),
-                  child: const Text('OK', style: TextStyle(fontFamily: 'Balatro', fontWeight: FontWeight.bold)),
+                  child: const Text('OK', style: TextStyle(fontFamily: GameVisuals.fontFamily, fontWeight: FontWeight.bold)),
                 ),
               ],
             ),
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Shrinks the home difficulty slab when a match starts, and grows it back
+/// on the way out. The state is kept (see its slot key) so the tween runs
+/// instead of appearing already at the match size.
+class _MatchDifficultyScale extends StatefulWidget {
+  const _MatchDifficultyScale({required this.shrunk, required this.value, required this.onChanged});
+
+  final bool shrunk;
+  final int value;
+  final ValueChanged<int> onChanged;
+
+  @override
+  State<_MatchDifficultyScale> createState() => _MatchDifficultyScaleState();
+}
+
+class _MatchDifficultyScaleState extends State<_MatchDifficultyScale> with SingleTickerProviderStateMixin {
+  static const double _matchScale = 0.7;
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 120),
+    value: widget.shrunk ? 1 : 0,
+  );
+
+  @override
+  void didUpdateWidget(_MatchDifficultyScale oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.shrunk == oldWidget.shrunk) return;
+    if (widget.shrunk) {
+      _controller.forward();
+    } else {
+      _controller.reverse();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (context, _) {
+        final t = Curves.easeOutCubic.transform(_controller.value);
+        return Material(
+          color: Colors.transparent,
+          child: TactileDifficultySlab(
+            key: const ValueKey('tactile-home-difficulty'),
+            value: widget.value,
+            scale: 1 + (_matchScale - 1) * t,
+            onChanged: widget.onChanged,
+          ),
+        );
+      },
     );
   }
 }
@@ -10037,11 +12383,15 @@ class _LeaderboardModal extends StatefulWidget {
   final bool isMobile;
   final VoidCallback onClose;
   final Future<List<Map<String, dynamic>>> Function() fetchLeaderboard;
+  final String? playerName;
+  final List<Map<String, dynamic>>? initialEntries;
 
   const _LeaderboardModal({
     required this.isMobile,
     required this.onClose,
     required this.fetchLeaderboard,
+    this.playerName,
+    this.initialEntries,
   });
 
   @override
@@ -10049,20 +12399,28 @@ class _LeaderboardModal extends StatefulWidget {
 }
 
 class _LeaderboardModalState extends State<_LeaderboardModal> {
-  List<Map<String, dynamic>> _entries = [];
-  bool _loading = true;
+  late List<Map<String, dynamic>> _entries;
+  late bool _loading;
   static const _cyan = Color(0xFF00D9FF);
 
   @override
   void initState() {
     super.initState();
-    _load();
+    final initial = widget.initialEntries;
+    if (initial != null) {
+      _entries = initial;
+      _loading = false;
+    } else {
+      _entries = [];
+      _loading = true;
+      _load();
+    }
   }
 
   Future<void> _load() async {
-    setState(() => _loading = true);
     final entries = await widget.fetchLeaderboard();
-    if (mounted) setState(() {
+    if (!mounted) return;
+    setState(() {
       _entries = entries;
       _loading = false;
     });
@@ -10070,6 +12428,15 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
 
   @override
   Widget build(BuildContext context) {
+    if (GameVisuals.isTactile) {
+      return TactileLeaderboardPanel(
+        isMobile: widget.isMobile,
+        entries: _entries,
+        loading: _loading,
+        playerName: widget.playerName,
+        onClose: widget.onClose,
+      );
+    }
     return GestureDetector(
       onTap: () {},
       child: Container(
@@ -10092,7 +12459,7 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
                   Text(
                     'High Scores',
                     style: const TextStyle(
-                      fontFamily: 'Balatro',
+                      fontFamily: GameVisuals.fontFamily,
                       fontSize: 22,
                       fontWeight: FontWeight.bold,
                       color: _cyan,
@@ -10109,7 +12476,7 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
                                 child: Text(
                                   'No scores yet',
                                   style: TextStyle(
-                                    fontFamily: 'Balatro',
+                                    fontFamily: GameVisuals.fontFamily,
                                     fontSize: 16,
                                     color: Colors.white70,
                                   ),
@@ -10128,7 +12495,7 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
                                         Text(
                                           '#${i + 1}  ${e['playerName']}',
                                           style: const TextStyle(
-                                            fontFamily: 'Balatro',
+                                            fontFamily: GameVisuals.fontFamily,
                                             fontSize: 16,
                                             color: Colors.white,
                                           ),
@@ -10136,7 +12503,7 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
                                         Text(
                                           '${e['score']}',
                                           style: const TextStyle(
-                                            fontFamily: 'Balatro',
+                                            fontFamily: GameVisuals.fontFamily,
                                             fontSize: 16,
                                             color: Colors.white,
                                           ),
@@ -10153,7 +12520,7 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
                     style: TextButton.styleFrom(
                       foregroundColor: _cyan,
                     ),
-                    child: const Text('Close', style: TextStyle(fontFamily: 'Balatro', fontWeight: FontWeight.bold)),
+                    child: const Text('Close', style: TextStyle(fontFamily: GameVisuals.fontFamily, fontWeight: FontWeight.bold)),
                   ),
                 ],
               ),
@@ -10271,12 +12638,16 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
   }
 
   void _startAnimationSequence() async {
+    if (!mounted) return;
     _backdropController.forward();
     await Future.delayed(const Duration(milliseconds: 100));
+    if (!mounted) return;
     _iconController.forward();
     await Future.delayed(const Duration(milliseconds: 200));
+    if (!mounted) return;
     _textController.forward();
     await Future.delayed(const Duration(milliseconds: 150));
+    if (!mounted) return;
     _buttonController.forward();
   }
 
@@ -10297,7 +12668,7 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
     }
     
     final isWin = widget.winner == 'player';
-    final accentColor = isWin ? Colors.greenAccent : Colors.redAccent;
+    final accentColor = isWin ? GameVisuals.victoryAccent : GameVisuals.defeatAccent;
 
     return AnimatedBuilder(
       animation: Listenable.merge([
@@ -10307,10 +12678,12 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
         _buttonOpacityAnimation,
       ]),
       builder: (context, child) {
-        return Container(
-          color: Colors.black.withOpacity(_backdropAnimation.value * 0.5),
+        final result = Container(
+          color: Colors.black.withOpacity(_backdropAnimation.value * GameVisuals.resultsBackdropOpacity),
           child: Stack(
             children: [
+              if (GameVisuals.isTactile && isWin)
+                const Positioned.fill(child: TactileConfetti()),
               Center(
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
@@ -10320,7 +12693,22 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
                       opacity: _iconOpacityAnimation.value,
                       child: Transform.scale(
                         scale: _iconScaleAnimation.value,
-                        child: _LongPressGlowIcon(
+                        child: GameVisuals.isTactile
+                            ? (isWin
+                                ? const SizedBox(
+                                    height: 120,
+                                    child: AspectRatio(
+                                      aspectRatio: kTactileGemWidgetAspect,
+                                      child: TactilePixelGem(),
+                                    ),
+                                  )
+                                : Icon(
+                                    Icons.heart_broken,
+                                    size: 110,
+                                    color: accentColor,
+                                    shadows: TactilePalette.outline(3, drop: 4),
+                                  ))
+                            : _LongPressGlowIcon(
                           icon: isWin ? Icons.diamond_sharp : Icons.heart_broken,
                           size: 120,
                           baseColor: accentColor,
@@ -10335,11 +12723,16 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
                       position: _textSlideAnimation,
                       child: FadeTransition(
                         opacity: _textOpacityAnimation,
-                        child: Text(
+                        child: GameVisuals.isTactile
+                            ? TactileResultBanner(
+                                isWin: isWin,
+                                fontSize: widget.isMobile ? 40 : 48,
+                              )
+                            : Text(
                           isWin ? 'Victory!' : 'Game Over!',
                           style: TextStyle(
                             color: accentColor,
-                            fontFamily: 'Balatro',
+                            fontFamily: GameVisuals.fontFamily,
                             fontSize: 48,
                             fontWeight: FontWeight.bold,
                             letterSpacing: 1.5,
@@ -10358,6 +12751,7 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
                         opacity: _buttonOpacityAnimation,
                         child: _AnimatedPressButton(
                           waitingForRematch: widget.waitingForRematch,
+                          readyLabel: widget.gameMode == 'trials' ? 'Next' : 'Next Game',
                           onPressed: widget.waitingForRematch ? null : widget.onNextGame,
                         ),
                       ),
@@ -10368,11 +12762,66 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
             ],
           ),
         );
+        // Tactile: a Material ancestor (and a no-decoration text style) keeps
+        // every label here free of Flutter's yellow missing-Material underline.
+        return GameVisuals.isTactile
+            ? Material(
+                type: MaterialType.transparency,
+                child: DefaultTextStyle.merge(
+                  style: const TextStyle(decoration: TextDecoration.none),
+                  child: result,
+                ),
+              )
+            : result;
+      },
+    );
+  }
+
+  Widget _buildTactileArcadeGameOver() {
+    final isNewHighScore = widget.arcadeScore >= widget.arcadeHighScore && widget.arcadeScore > 0;
+    return AnimatedBuilder(
+      animation: Listenable.merge([
+        _backdropAnimation,
+        _iconScaleAnimation,
+        _textSlideAnimation,
+        _buttonOpacityAnimation,
+      ]),
+      builder: (context, child) {
+        return Material(
+          type: MaterialType.transparency,
+          child: DefaultTextStyle.merge(
+            style: const TextStyle(decoration: TextDecoration.none),
+            child: Container(
+              color: Colors.black.withOpacity(_backdropAnimation.value * GameVisuals.resultsBackdropOpacity),
+              child: Center(
+                child: SingleChildScrollView(
+                  child: Opacity(
+                    opacity: _iconOpacityAnimation.value,
+                    child: Transform.scale(
+                      scale: _iconScaleAnimation.value,
+                      child: TactileArcadeResult(
+                        score: widget.arcadeScore,
+                        highScore: widget.arcadeHighScore,
+                        isNewHighScore: isNewHighScore,
+                        time: widget.arcadeSurvivalTime,
+                        streak: widget.arcadeHighestStreak,
+                        plays: widget.arcadeValidPlaysCount,
+                        fontSize: widget.isMobile ? 32 : 44,
+                        onTryAgain: widget.onNextGame,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
       },
     );
   }
 
   Widget _buildArcadeGameOver() {
+    if (GameVisuals.isTactile) return _buildTactileArcadeGameOver();
     final isNewHighScore = widget.arcadeScore >= widget.arcadeHighScore && widget.arcadeScore > 0;
     final accentColor = const Color(0xFF00D9FF);
     
@@ -10386,7 +12835,7 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
       builder: (context, child) {
         return Container(
           // Match regular game over backdrop opacity to show playmat through
-          color: Colors.black.withOpacity(_backdropAnimation.value * 0.5),
+          color: Colors.black.withOpacity(_backdropAnimation.value * GameVisuals.resultsBackdropOpacity),
           child: Center(
             child: SingleChildScrollView(
               child: Column(
@@ -10416,7 +12865,7 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
                         "Time's Up!",
                         style: TextStyle(
                           color: accentColor,
-                          fontFamily: 'Balatro',
+                          fontFamily: GameVisuals.fontFamily,
                           fontSize: widget.isMobile ? 36 : 48,
                           fontWeight: FontWeight.bold,
                           letterSpacing: 1.5,
@@ -10451,7 +12900,7 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
                               Text(
                                 '${widget.arcadeScore}',
                                 style: TextStyle(
-                                  fontFamily: 'Balatro',
+                                  fontFamily: GameVisuals.fontFamily,
                                   color: accentColor,
                                   fontSize: widget.isMobile ? 32 : 40,
                                   fontWeight: FontWeight.bold,
@@ -10465,7 +12914,7 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
                               child: Text(
                                 'NEW HIGH SCORE!',
                                 style: TextStyle(
-                                  fontFamily: 'Balatro',
+                                  fontFamily: GameVisuals.fontFamily,
                                   color: Colors.amber,
                                   fontSize: widget.isMobile ? 14 : 16,
                                   fontWeight: FontWeight.bold,
@@ -10490,7 +12939,7 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
                           Text(
                             'High Score: ${widget.arcadeHighScore}',
                             style: TextStyle(
-                              fontFamily: 'Balatro',
+                              fontFamily: GameVisuals.fontFamily,
                               color: Colors.white54,
                               fontSize: widget.isMobile ? 12 : 14,
                             ),
@@ -10523,7 +12972,7 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
                                 Text(
                                   'Try Again',
                                   style: TextStyle(
-                                    fontFamily: 'Balatro',
+                                    fontFamily: GameVisuals.fontFamily,
                                     fontSize: widget.isMobile ? 16 : 18,
                                     fontWeight: FontWeight.bold,
                                   ),
@@ -10550,7 +12999,7 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
         Text(
           value,
           style: TextStyle(
-            fontFamily: 'Balatro',
+            fontFamily: GameVisuals.fontFamily,
             color: Colors.white,
             fontSize: widget.isMobile ? 18 : 22,
             fontWeight: FontWeight.bold,
@@ -10559,7 +13008,7 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
         Text(
           label,
           style: TextStyle(
-            fontFamily: 'Balatro',
+            fontFamily: GameVisuals.fontFamily,
             color: Colors.white54,
             fontSize: widget.isMobile ? 10 : 12,
           ),
@@ -10573,10 +13022,12 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
 class _AnimatedPressButton extends StatefulWidget {
   final bool waitingForRematch;
   final VoidCallback? onPressed;
+  final String readyLabel;
 
   const _AnimatedPressButton({
     required this.waitingForRematch,
     this.onPressed,
+    this.readyLabel = 'Next Game',
   });
 
   @override
@@ -10630,6 +13081,17 @@ class _AnimatedPressButtonState extends State<_AnimatedPressButton>
 
   @override
   Widget build(BuildContext context) {
+    if (GameVisuals.isTactile) {
+      return TactileSlabButton(
+        key: widget.readyLabel == 'Next' ? const ValueKey('trial-next') : null,
+        label: widget.waitingForRematch ? 'Waiting for opponent...' : widget.readyLabel,
+        onPressed: widget.onPressed,
+        color: widget.waitingForRematch ? const Color(0xFFB9B3C6) : GameVisuals.primaryButton,
+        width: widget.waitingForRematch ? 300 : 240,
+        height: 60,
+        fontSize: widget.waitingForRematch ? 18 : 24,
+      );
+    }
     return GestureDetector(
       onTapDown: _handleTapDown,
       onTapUp: _handleTapUp,
@@ -10643,7 +13105,7 @@ class _AnimatedPressButtonState extends State<_AnimatedPressButton>
               style: ElevatedButton.styleFrom(
                 backgroundColor: widget.waitingForRematch
                     ? Colors.grey[700]
-                    : const Color.fromARGB(255, 77, 104, 255),
+                    : GameVisuals.primaryButton,
                 foregroundColor: Colors.white,
                 disabledBackgroundColor: const Color.fromARGB(240, 97, 97, 97),
                 disabledForegroundColor: const Color.fromARGB(255, 230, 230, 230),
@@ -10652,9 +13114,9 @@ class _AnimatedPressButtonState extends State<_AnimatedPressButton>
               ),
               onPressed: widget.onPressed,
               child: Text(
-                widget.waitingForRematch ? 'Waiting for opponent...' : 'Next Game',
+                widget.waitingForRematch ? 'Waiting for opponent...' : widget.readyLabel,
                 style: const TextStyle(
-                  fontFamily: 'Balatro',
+                  fontFamily: GameVisuals.fontFamily,
                   fontWeight: FontWeight.bold,
                   fontSize: 16,
                 ),
@@ -10851,7 +13313,7 @@ class _PlayButtonState extends State<_PlayButton>
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(8),
                 // Same shadow style as field cards
-                boxShadow: [
+                boxShadow: GameVisuals.isTactile ? const <BoxShadow>[] : [
                   BoxShadow(
                     color: Colors.black.withOpacity(_isPressed ? 0.25 : 0.4),
                     blurRadius: _isPressed ? 4 : 8,
@@ -10862,11 +13324,10 @@ class _PlayButtonState extends State<_PlayButton>
               ),
               child: Opacity(
                 opacity: widget.canPlay ? 1.0 : 0.4,
-                child: Image.asset(
+                child: tactileOrAssetOp(
                   'assets/images/equal.png',
-                  width: imageSize,
-                  height: imageSize,
-                  fit: BoxFit.contain,
+                  imageSize,
+                  press: _isPressed ? 1 : 0,
                 ),
               ),
             ),
@@ -10971,14 +13432,7 @@ class _OperatorButtonState extends State<_OperatorButton>
               ),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(8),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(0.4),
-                    blurRadius: 8,
-                    offset: const Offset(2, 4),
-                    spreadRadius: 1,
-                  ),
-                ],
+                boxShadow: GameVisuals.cardShadow,
               ),
               child: (widget.isSwiping && widget.swipeDirection == -1 && widget.swipeTiltAmount > 0 && widget.swipeOperatorStartValue != null)
                   ? Stack(
@@ -10986,29 +13440,23 @@ class _OperatorButtonState extends State<_OperatorButton>
                       children: [
                         Opacity(
                           opacity: 1 - widget.swipeTiltAmount,
-                          child: Image.asset(
+                          child: tactileOrAssetOp(
                             widget.swipeOperatorStartValue == '+' ? 'assets/images/plus.png' : 'assets/images/minus.png',
-                            width: imageSize,
-                            height: imageSize,
-                            fit: BoxFit.contain,
+                            imageSize,
                           ),
                         ),
                         Opacity(
                           opacity: widget.swipeTiltAmount,
-                          child: Image.asset(
+                          child: tactileOrAssetOp(
                             widget.swipeOperatorStartValue == '+' ? 'assets/images/minus.png' : 'assets/images/plus.png',
-                            width: imageSize,
-                            height: imageSize,
-                            fit: BoxFit.contain,
+                            imageSize,
                           ),
                         ),
                       ],
                     )
-                  : Image.asset(
+                  : tactileOrAssetOp(
                       widget.operator == '+' ? 'assets/images/plus.png' : 'assets/images/minus.png',
-                      width: imageSize,
-                      height: imageSize,
-                      fit: BoxFit.contain,
+                      imageSize,
                     ),
             ),
             ),
@@ -11685,97 +14133,128 @@ class _TutorialOverlayState extends State<_TutorialOverlay> {
 
     return Stack(
       children: [
-        // Dim overlay: always show when we have tap-to-advance or when we have a spotlight (e.g. step 2)
-        if (!requiresGameInteraction || widget.highlightRect != null)
+        // Full-screen tap catcher for tap-to-advance steps. Instruction chrome
+        // below uses IgnorePointer so taps on the bubble still advance.
+        if (!requiresGameInteraction)
           Positioned.fill(
-            child: requiresGameInteraction
-                ? IgnorePointer(
-                    child: CustomPaint(
-                      painter: _SpotlightPainter(
-                        highlightRect: widget.highlightRect,
-                        overlayColor: Colors.black.withOpacity(0.7),
-                      ),
-                    ),
-                  )
-                : GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () {
-                      if (widget.step.requiredAction == RequiredAction.tapAnywhere ||
-                          widget.step.requiredAction == RequiredAction.triggerVictory) {
-                        widget.onTapAnywhere();
-                      }
-                    },
-                    child: CustomPaint(
-                      painter: _SpotlightPainter(
-                        highlightRect: widget.highlightRect,
-                        overlayColor: Colors.black.withOpacity(0.7),
-                      ),
-                    ),
-                  ),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                if (widget.step.requiredAction == RequiredAction.tapAnywhere ||
+                    widget.step.requiredAction == RequiredAction.triggerVictory) {
+                  widget.onTapAnywhere();
+                }
+              },
+              child: CustomPaint(
+                painter: _SpotlightPainter(
+                  highlightRect: widget.highlightRect,
+                  overlayColor: GameVisuals.isTactile ? TactilePalette.ink.withOpacity(0.72) : Colors.black.withOpacity(0.7),
+                ),
+              ),
+            ),
           ),
-        Positioned(
-          top: widget.isMobile ? 8 : 12,
-          left: 0,
-          right: 0,
-          child: Center(
-            child: RepaintBoundary(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Image.asset(
-                    'assets/images/rust.gif',
-                    width: widget.isMobile ? 108 : 132,
-                    height: widget.isMobile ? 108 : 132,
-                    fit: BoxFit.contain,
-                  ),
-                  Transform.translate(
-                    offset: const Offset(0, -30),
-                    child: Container(
-                    constraints: BoxConstraints(maxWidth: screenSize.width * 0.85),
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF141414),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: const Color.fromARGB(255, 92, 96, 255),
-                        width: 1,
-                      ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: const Color.fromARGB(255, 92, 96, 255).withOpacity(0.3),
-                          blurRadius: 12,
-                          spreadRadius: 2,
+        // Spotlight only (no hit target) when the player must use the cards.
+        if (requiresGameInteraction && widget.highlightRect != null)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: CustomPaint(
+                painter: _SpotlightPainter(
+                  highlightRect: widget.highlightRect,
+                  overlayColor: GameVisuals.isTactile ? TactilePalette.ink.withOpacity(0.72) : Colors.black.withOpacity(0.7),
+                ),
+              ),
+            ),
+          ),
+        // Decorative chrome must not steal swipes/taps meant for the board or
+        // the full-screen tap catcher underneath.
+        IgnorePointer(
+          child: Stack(
+            children: [
+              Positioned(
+                top: widget.isMobile ? 8 : 12,
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: RepaintBoundary(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Image.asset(
+                          'assets/images/rust.gif',
+                          width: widget.isMobile ? 108 : 132,
+                          height: widget.isMobile ? 108 : 132,
+                          fit: BoxFit.contain,
+                        ),
+                        Transform.translate(
+                          offset: const Offset(0, -30),
+                          child: Container(
+                            constraints: BoxConstraints(maxWidth: screenSize.width * 0.85),
+                            padding: const EdgeInsets.all(16),
+                            decoration: BoxDecoration(
+                              color: GameVisuals.tutorialBubbleFill,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: GameVisuals.tutorialBubbleBorder,
+                                width: GameVisuals.isTactile ? 3 : 1,
+                              ),
+                              boxShadow: [
+                                if (GameVisuals.isTactile)
+                                  const BoxShadow(color: TactilePalette.ink, offset: Offset(0, 5))
+                                else
+                                  BoxShadow(
+                                    color: GameVisuals.tutorialBubbleBorder.withOpacity(0.3),
+                                    blurRadius: 12,
+                                    spreadRadius: 2,
+                                  ),
+                              ],
+                            ),
+                            child: widget.isTransitioning
+                                ? Text(
+                                    widget.step.instructionText,
+                                    style: TextStyle(
+                                      fontFamily: GameVisuals.fontFamily,
+                                      fontSize: widget.isMobile ? 14 : 16,
+                                      color: GameVisuals.tutorialText,
+                                      height: 1.4,
+                                    ),
+                                    textAlign: TextAlign.center,
+                                  )
+                                : _TypewriterText(
+                                    key: ValueKey(widget.step.stepNumber),
+                                    text: widget.step.instructionText,
+                                    stepNumber: widget.step.stepNumber,
+                                    style: TextStyle(
+                                      fontFamily: GameVisuals.fontFamily,
+                                      fontSize: widget.isMobile ? 14 : 16,
+                                      color: GameVisuals.tutorialText,
+                                      height: 1.4,
+                                    ),
+                                    textAlign: TextAlign.center,
+                                  ),
+                          ),
                         ),
                       ],
                     ),
-                    child: widget.isTransitioning
-                        ? Text(
-                            widget.step.instructionText,
-                            style: TextStyle(
-                              fontFamily: 'Balatro',
-                              fontSize: widget.isMobile ? 14 : 16,
-                              color: Colors.white,
-                              height: 1.4,
-                            ),
-                            textAlign: TextAlign.center,
-                          )
-                        : _TypewriterText(
-                            key: ValueKey(widget.step.stepNumber),
-                            text: widget.step.instructionText,
-                            stepNumber: widget.step.stepNumber,
-                            style: TextStyle(
-                              fontFamily: 'Balatro',
-                              fontSize: widget.isMobile ? 14 : 16,
-                              color: Colors.white,
-                              height: 1.4,
-                            ),
-                            textAlign: TextAlign.center,
-                          ),
                   ),
                 ),
-                ],
               ),
-            ),
+              Positioned(
+                bottom: widget.isMobile ? 16 : 24,
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: Text(
+                    '${widget.step.stepNumber} / ${tutorialSteps.length}',
+                    style: TextStyle(
+                      fontFamily: GameVisuals.fontFamily,
+                      fontSize: 12,
+                      color: GameVisuals.isTactile ? TactilePalette.cream : const Color.fromARGB(96, 0, 0, 0),
+                      shadows: GameVisuals.isTactile ? TactilePalette.outline(1.5) : null,
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
         if (widget.showSkipButton)
@@ -11786,7 +14265,8 @@ class _TutorialOverlayState extends State<_TutorialOverlay> {
               child: TextButton(
                 onPressed: widget.onSkipTutorial,
                 style: TextButton.styleFrom(
-                  backgroundColor: Colors.black38,
+                  backgroundColor: GameVisuals.isTactile ? TactilePalette.cream : Colors.black38,
+                  side: GameVisuals.isTactile ? const BorderSide(color: TactilePalette.ink, width: 3) : null,
                   padding: const EdgeInsets.all(8),
                   minimumSize: Size.zero,
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -11794,25 +14274,10 @@ class _TutorialOverlayState extends State<_TutorialOverlay> {
                     borderRadius: BorderRadius.circular(16),
                   ),
                 ),
-                child: const Icon(Icons.skip_next, color: Color.fromARGB(125, 255, 255, 255), size: 20),
+                child: Icon(Icons.skip_next, color: GameVisuals.isTactile ? TactilePalette.ink : const Color.fromARGB(125, 255, 255, 255), size: 20),
               ),
             ),
           ),
-        Positioned(
-          bottom: widget.isMobile ? 16 : 24,
-          left: 0,
-          right: 0,
-          child: Center(
-            child: Text(
-              '${widget.step.stepNumber} / ${tutorialSteps.length}',
-              style: const TextStyle(
-                fontFamily: 'Balatro',
-                fontSize: 12,
-                color: Color.fromARGB(96, 0, 0, 0),
-              ),
-            ),
-          ),
-        ),
       ],
     );
   }
@@ -11910,8 +14375,8 @@ class _TypewriterTextState extends State<_TypewriterText>
         duration: const Duration(milliseconds: 165),
       );
       _step4PulseAnimation = ColorTween(
-        begin: Colors.white,
-        end: _step4LightBlue,
+        begin: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
+        end: GameVisuals.isTactile ? TactilePalette.hintBlue : _step4LightBlue,
       ).animate(CurvedAnimation(parent: _step4PulseController!, curve: Curves.easeInOut));
     }
     _startTyping();
@@ -12030,7 +14495,8 @@ class _TypewriterTextState extends State<_TypewriterText>
       return AnimatedBuilder(
         animation: _step4PulseAnimation!,
         builder: (context, child) {
-          final step4Color = _step4PulseAnimation!.value ?? Colors.white;
+          final step4Color = _step4PulseAnimation!.value ??
+              (GameVisuals.isTactile ? TactilePalette.ink : Colors.white);
           final oscillatingColor = ix >= 0 ? (_colorAnimation.value ?? Colors.blueAccent) : Colors.blueAccent;
           final spans = buildSpans(oscillatingColor, step4PulseColor: step4Color);
           if (spans.isEmpty) {
@@ -12156,7 +14622,7 @@ class _ArcadeScoreDisplayState extends State<_ArcadeScoreDisplay>
                     return Text(
                       '${widget.score}',
                       style: TextStyle(
-                        fontFamily: 'Balatro',
+                        fontFamily: GameVisuals.fontFamily,
                         color: _colorPulseAnimation.value ?? _originalColor,
                         fontSize: widget.isMobile ? 24 : 28,
                         fontWeight: FontWeight.bold,
@@ -12196,7 +14662,7 @@ class _ArcadeScoreDisplayState extends State<_ArcadeScoreDisplay>
                   Text(
                     'x${widget.streak}',
                     style: TextStyle(
-                      fontFamily: 'Balatro',
+                      fontFamily: GameVisuals.fontFamily,
                       color: Colors.orangeAccent,
                       fontSize: widget.isMobile ? 14 : 16,
                       fontWeight: FontWeight.bold,
@@ -12209,4 +14675,18 @@ class _ArcadeScoreDisplayState extends State<_ArcadeScoreDisplay>
       ),
     );
   }
+}
+
+/// The +, - and = tiles: the classic PNG, or the Tactile slab with a pixel symbol.
+Widget tactileOrAssetOp(String asset, double size, {double press = 0}) {
+  if (GameVisuals.isTactile) {
+    final symbol = asset.contains('plus') ? '+' : (asset.contains('minus') ? '-' : '=');
+    return TactileSymbolTile(symbol: symbol, size: size, press: press);
+  }
+  return Image.asset(
+    asset,
+    width: size,
+    height: size,
+    fit: BoxFit.contain,
+  );
 }
