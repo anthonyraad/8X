@@ -1117,11 +1117,14 @@ void _checkAndUpdateHighScore() {
       }
       FirebaseDatabase.instance.goOnline();
       try {
-        final offsetSnap = await FirebaseDatabase.instance
+        // .get() on a .info path throws "Invalid token in path" on web, so
+        // read the first value from a listener instead (works everywhere).
+        final offsetEvent = await FirebaseDatabase.instance
             .ref('.info/serverTimeOffset')
-            .get()
+            .onValue
+            .first
             .timeout(const Duration(seconds: 5));
-        _serverTimeOffsetMs = (offsetSnap.value as num?)?.toInt() ?? 0;
+        _serverTimeOffsetMs = (offsetEvent.snapshot.value as num?)?.toInt() ?? 0;
         print('QP: SERVER_OFFSET_MS=$_serverTimeOffsetMs');
       } catch (e) {
         print('QP: SERVER_OFFSET_FAIL error=$e');
@@ -1142,76 +1145,62 @@ void _checkAndUpdateHighScore() {
   }
 
   /// Newest waiting quick-match room with exactly one other player.
-  /// Each candidate is re-read so a stale list snapshot cannot seat us in a full room.
-  /// Scan shape matches Irodoku: filter quick-match lobbies, sort by createdAt locally.
+  ///
+  /// One server-filtered query (lobbies created in the last few minutes),
+  /// then the open lobbies are picked out of that snapshot in memory and
+  /// only those few are re-read, so a stale list cannot seat us in a full
+  /// room. Re-reading every scanned room one by one (120 sequential reads,
+  /// about 9 seconds per pass) is what kept quick play from ever hosting in
+  /// time for two players to meet.
   Future<String?> _findOpenQuickMatchRoom({bool oldest = false}) async {
     final roomsRef = FirebaseDatabase.instance.ref('rooms');
-    final rooms = <dynamic, dynamic>{};
-    Future<void> absorb(DataSnapshot snapshot) async {
-      if (!snapshot.exists || snapshot.value is! Map) return;
-      rooms.addAll(Map<dynamic, dynamic>.from(snapshot.value as Map));
-    }
-    var queried = false;
-    // Prefer the isQuickMatch index (Irodoku filters by app tag the same way).
+    final now = _qpNowMs();
+    Map<dynamic, dynamic> rooms = <dynamic, dynamic>{};
+    DataSnapshot? snapshot;
     try {
-      await absorb(await roomsRef
-          .orderByChild('isQuickMatch')
-          .equalTo(true)
-          .limitToLast(QuickMatchRules.scanLimit)
-          .get()
-          .timeout(_quickMatchNetTimeout));
-      queried = true;
-      print('QP: QUERY_USED isQuickMatch limitToLast(${QuickMatchRules.scanLimit})');
-    } on TimeoutException {
-      rethrow;
-    } catch (e) {
-      print('QP: QUERY_isQuickMatch_FAILED error=$e');
-    }
-    try {
-      await absorb(await roomsRef
+      snapshot = await roomsRef
           .orderByChild('createdAt')
-          .limitToLast(QuickMatchRules.scanLimit)
+          .startAt(QuickMatchRules.recentWindowStart(now))
           .get()
-          .timeout(_quickMatchNetTimeout));
-      queried = true;
-      print('QP: QUERY_USED createdAt limitToLast(${QuickMatchRules.scanLimit})');
+          .timeout(_quickMatchNetTimeout);
+      print('QP: QUERY_USED createdAt>=recent');
     } on TimeoutException {
       rethrow;
     } catch (e) {
-      print('QP: QUERY_createdAt_FAILED error=$e');
-    }
-    if (!queried) {
+      print('QP: QUERY_recent_FAILED error=$e');
       try {
-        await absorb(await roomsRef
+        snapshot = await roomsRef
+            .orderByChild('isQuickMatch')
+            .equalTo(true)
             .limitToLast(QuickMatchRules.scanLimit)
             .get()
-            .timeout(_quickMatchNetTimeout));
-        print('QP: QUERY_USED limitToLast(${QuickMatchRules.scanLimit})');
+            .timeout(_quickMatchNetTimeout);
+        print('QP: QUERY_USED isQuickMatch limitToLast(${QuickMatchRules.scanLimit})');
       } on TimeoutException {
         rethrow;
-      } catch (e) {
-        print('QP: QUERY_FAILED error=$e');
+      } catch (e2) {
+        print('QP: QUERY_FAILED error=$e2');
         return null;
       }
     }
-    if (rooms.isEmpty) {
-      print('QP: QUERY_EMPTY');
-      return null;
+    if (snapshot.exists && snapshot.value is Map) {
+      rooms = Map<dynamic, dynamic>.from(snapshot.value as Map);
     }
-    final entries = rooms.entries.toList()
-      ..sort((a, b) => QuickMatchRules.createdAtOf(b.value)
-          .compareTo(QuickMatchRules.createdAtOf(a.value)));
-    final ordered = oldest ? entries.reversed : entries;
-    print('QP: QUERY_DONE roomCount=${entries.length} oldest=$oldest');
-    for (final entry in ordered) {
-      final code = entry.key.toString();
-      if (code == roomCode) continue;
+    final candidates = QuickMatchRules.openLobbyCodes(
+      rooms,
+      now: now,
+      selfPlayerId: playerId,
+      excludeCode: roomCode,
+      oldestFirst: oldest,
+    );
+    print('QP: QUERY_DONE roomCount=${rooms.length} open=${candidates.length} oldest=$oldest');
+    for (final code in candidates) {
       if (await _isJoinableQuickRoom(code)) {
         print('QP: JOINABLE room=$code');
         return code;
       }
     }
-    print('QP: NO_JOINABLE checked=${entries.length}');
+    if (candidates.isNotEmpty) print('QP: NO_JOINABLE checked=${candidates.length}');
     return null;
   }
 
@@ -1220,31 +1209,17 @@ void _checkAndUpdateHighScore() {
         .ref('rooms/$code')
         .get()
         .timeout(_quickMatchNetTimeout);
-    if (!snap.exists || snap.value is! Map) return false;
-    final room = Map<dynamic, dynamic>.from(snap.value as Map);
-    if (room['isQuickMatch'] != true) return false;
-    if (room['gameState']?.toString() != 'waiting') return false;
-    final players = room['players'] is Map
-        ? Map<dynamic, dynamic>.from(room['players'] as Map)
-        : <dynamic, dynamic>{};
-    if (players.length != 1) return false;
-    if (playerId != null && players.containsKey(playerId)) return false;
+    if (!snap.exists) return false;
     // Age is measured with the RTDB server offset so device clocks cannot
     // hide a live lobby from each other (the bug that broke phone↔emulator).
-    if (!QuickMatchRules.isFreshLobby(
-      room['createdAt'] is num ? room['createdAt'] as num : null,
-      _qpNowMs(),
-    )) {
-      return false;
-    }
-    return true;
+    return QuickMatchRules.isOpenLobby(snap.value, now: _qpNowMs(), selfPlayerId: playerId);
   }
 
   /// The newer lobby leaves and sits in the older one, so two simultaneous
   /// searches end up in a single room instead of waiting on each other.
   Future<void> _yieldLobbyIfEarlierExists(int epoch, String mine, int myCreatedAt) async {
-    for (var i = 0; i < 8; i++) {
-      await Future.delayed(const Duration(milliseconds: 700));
+    for (var i = 0; i < QuickMatchRules.mergePolls; i++) {
+      await Future.delayed(QuickMatchRules.mergePollInterval);
       if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame || !isHost || roomCode != mine) {
         return;
       }
@@ -1256,8 +1231,14 @@ void _checkAndUpdateHighScore() {
       if (open == null || open == mine) continue;
       final theirAtSnap = await FirebaseDatabase.instance.ref('rooms/$open/createdAt').get();
       final theirAt = theirAtSnap.value is num ? (theirAtSnap.value as num).toInt() : myCreatedAt;
-      final older = theirAt < myCreatedAt || (theirAt == myCreatedAt && open.compareTo(mine) < 0);
-      if (!older) continue;
+      if (!QuickMatchRules.shouldYieldTo(
+        mine: mine,
+        myCreatedAt: myCreatedAt,
+        theirs: open,
+        theirCreatedAt: theirAt,
+      )) {
+        continue;
+      }
       if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame || roomCode != mine) return;
 
       print('QP: YIELD mine=$mine -> $open');
@@ -1341,7 +1322,7 @@ void _checkAndUpdateHighScore() {
       print('QP: SEARCH_START playerId=$playerId epoch=$epoch');
 
       // Irodoku pattern: try open seats several times before hosting a lobby.
-      for (var attempt = 0; attempt < 6; attempt++) {
+      for (var attempt = 0; attempt < QuickMatchRules.searchAttempts; attempt++) {
         if (!mounted || epoch != _quickMatchEpoch || !isSearchingForGame) {
           print('QP: SEARCH_ABORTED');
           return;
