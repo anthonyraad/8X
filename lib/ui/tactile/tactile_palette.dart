@@ -11,6 +11,8 @@ class TactilePalette {
   static const Color sky = Color(0xFF5BC0FF);
   static const Color mint = Color(0xFF3DDC84);
   static const Color lavender = Color(0xFFB58CFF);
+  /// Deep blue-violet for the Lucky Mode checkbox (cream tick 5.3:1).
+  static const Color indigo = Color(0xFF4B54D6);
   /// Light lavender: was the home Play fill, now the Versus fill (ink label 7.4:1).
   static const Color playLavender = Color(0xFFC4A3FF);
   /// Deeper violet than [playLavender], for the home Trials slab (ink label 4.9:1).
@@ -148,6 +150,7 @@ class TactilePalette {
     Color highlight = const Color(0x80FFFFFF),
     Color shade = const Color(0x21000000),
     bool cssAngle = false,
+    Color? splitFill,
   }) {
     final bodyH = size.height - depth;
     final drop = depth * press;
@@ -157,6 +160,20 @@ class TactilePalette {
       canvas.drawRRect(shadowRect, Paint()..color = shadow);
     }
     canvas.drawRRect(body, Paint()..color = fill);
+    if (splitFill != null) {
+      // Bottom-right diagonal half, from the top-right corner to the bottom-left.
+      canvas.save();
+      canvas.clipRRect(body);
+      canvas.drawPath(
+        Path()
+          ..moveTo(body.right, body.top)
+          ..lineTo(body.right, body.bottom)
+          ..lineTo(body.left, body.bottom)
+          ..close(),
+        Paint()..color = splitFill,
+      );
+      canvas.restore();
+    }
     paintCelBands(canvas, body,
         highlight: highlight, shade: shade, cssAngle: cssAngle, inset: cssAngle ? outline : 0);
     canvas.drawRRect(

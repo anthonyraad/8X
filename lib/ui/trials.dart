@@ -511,3 +511,16 @@ bool trialObjectiveMet(TrialSpec spec, {required bool scoredWithMod, required bo
       return true;
   }
 }
+
+/// Prize cards each side starts with in a Lucky Mode multiplayer game.
+const int kLuckyStocks = 4;
+
+/// Lucky Mode's pair for one game: a charmed and a hexed card rank. Picked
+/// independently from all 14 cards, so both can land on the same one.
+({String charmed, String hexed}) rollLuckyCards(Random rng) {
+  const ranks = TrialSpec.uniqueCardRanks;
+  return (
+    charmed: ranks[rng.nextInt(ranks.length)],
+    hexed: ranks[rng.nextInt(ranks.length)],
+  );
+}

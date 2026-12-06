@@ -316,7 +316,7 @@ class TactileHomeButtonSpec {
 /// Mock .ib: a 46 px cream square slab (15 px radius, 3.5 px ink border,
 /// 5 px hard drop, cel shine) holding a 22 px mark. The home Settings button
 /// shows a Balatro "&"; [glyph] is the stroked-icon alternative.
-class TactileIconSlab extends StatelessWidget {
+class TactileIconSlab extends StatefulWidget {
   const TactileIconSlab({
     super.key,
     this.glyph,
@@ -324,6 +324,7 @@ class TactileIconSlab extends StatelessWidget {
     required this.onPressed,
     this.tooltip,
     this.color = TactilePalette.cream,
+    this.size = side,
   }) : assert(glyph != null || mark != null);
   final TactileGlyphIcon? glyph;
   final String? mark;
@@ -331,43 +332,103 @@ class TactileIconSlab extends StatelessWidget {
   final String? tooltip;
   final Color color;
 
+  /// Slab width and height (46 on the home screen; smaller in-game).
+  final double size;
+
   static const double side = 46, depth = 5;
 
   @override
-  Widget build(BuildContext context) {
-    Widget w = GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: menuTap(onPressed),
-      child: SizedBox(
-        width: side,
-        height: side + depth,
-        child: CustomPaint(
-          painter: _ButtonPainter(
-              color: color, depth: depth, press: 0, radius: 15, outline: 3.5, cssShine: true),
-          child: Padding(
-            padding: const EdgeInsets.only(bottom: depth),
-            child: Center(
-              child: mark != null
-                  ? Text(
-                      mark!,
-                      style: const TextStyle(
-                        fontFamily: GameVisuals.fontFamily,
-                        fontSize: 22,
-                        height: 1,
-                        color: TactilePalette.ink,
-                      ),
-                    )
-                  : TactileStrokeIcon(glyph!, color: TactilePalette.ink, size: 22),
-            ),
-          ),
-        ),
-      ),
-    );
-    if (tooltip != null) w = Tooltip(message: tooltip!, child: w);
-    return Semantics(button: true, label: tooltip, child: w);
-  }
+  State<TactileIconSlab> createState() => _TactileIconSlabState();
 }
 
+/// Presses like the main menu slabs: sinks while held, then squashes, stretches
+/// and settles when tapped, running the action partway through.
+class _TactileIconSlabState extends State<TactileIconSlab> with SingleTickerProviderStateMixin {
+  late final AnimationController _c =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 300));
+  bool _down = false;
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  void _fire() {
+    final cb = widget.onPressed;
+    if (cb == null) return;
+    MenuSound.play();
+    _c.forward(from: 0);
+    Future.delayed(const Duration(milliseconds: 140), () {
+      if (mounted) cb();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = widget.onPressed != null;
+    const depth = TactileIconSlab.depth;
+    const side = TactileIconSlab.side;
+    final size = widget.size;
+    Widget w = GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: enabled ? (_) => setState(() => _down = true) : null,
+      onTapCancel: enabled ? () => setState(() => _down = false) : null,
+      onTapUp: enabled ? (_) => setState(() => _down = false) : null,
+      onTap: enabled ? _fire : null,
+      child: AnimatedBuilder(
+        animation: _c,
+        builder: (context, _) {
+          final pose = _c.isAnimating
+              ? tactilePressPose(_c.value)
+              : (sx: 1.0, sy: 1.0, press: _down ? 0.6 : 0.0, lift: 0.0);
+          return Transform.translate(
+            offset: Offset(0, -pose.lift),
+            child: Transform(
+              alignment: Alignment.bottomCenter,
+              transform: Matrix4.diagonal3Values(pose.sx, pose.sy, 1),
+              child: SizedBox(
+                width: size,
+                height: size + depth,
+                child: CustomPaint(
+                  painter: _ButtonPainter(
+                      color: widget.color,
+                      depth: depth,
+                      press: pose.press,
+                      radius: 15 * size / side,
+                      outline: 3.5,
+                      cssShine: true),
+                  child: Padding(
+                    padding: EdgeInsets.only(
+                      top: depth * pose.press,
+                      bottom: depth * (1 - pose.press),
+                    ),
+                    child: Center(
+                      child: widget.mark != null
+                          ? Text(
+                              widget.mark!,
+                              style: const TextStyle(
+                                fontFamily: GameVisuals.fontFamily,
+                                fontSize: 22,
+                                height: 1,
+                                color: TactilePalette.ink,
+                              ),
+                            )
+                          : TactileStrokeIcon(widget.glyph!,
+                              color: TactilePalette.ink, size: 22 * size / side),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    if (widget.tooltip != null) w = Tooltip(message: widget.tooltip!, child: w);
+    return Semantics(button: true, label: widget.tooltip, child: w);
+  }
+}
 /// Mock .chip: a 38 px cream pill slab (19 px radius, 3.5 px ink border,
 /// 5 px drop, cel shine), 14 px side padding, an icon, an 8 px gap and a
 /// 17 px Balatro label. The Tactile home shows "Best N" (best win streak) here.
@@ -502,7 +563,7 @@ class TactileDifficultySlab extends StatelessWidget {
 }
 
 /// The mock's stroked USERS / CLOCK icons (24-unit viewBox, 2.6 stroke).
-enum TactileGlyphIcon { users, clock, scissors, gear }
+enum TactileGlyphIcon { users, clock, scissors, gear, home }
 
 class TactileStrokeIcon extends StatelessWidget {
   const TactileStrokeIcon(this.icon, {super.key, required this.color, this.size = 22});
@@ -591,6 +652,22 @@ class _StrokeIconPainter extends CustomPainter {
               ..lineTo(6.6, 17.4)
               ..moveTo(17.4, 6.6)
               ..lineTo(19.2, 4.8),
+            p);
+      case TactileGlyphIcon.home:
+        // A chunky house: roof, walls and a door.
+        canvas.drawPath(
+            Path()
+              ..moveTo(2.6, 11.6)
+              ..lineTo(12, 3.2)
+              ..lineTo(21.4, 11.6)
+              ..moveTo(5.2, 9.8)
+              ..lineTo(5.2, 20.6)
+              ..lineTo(18.8, 20.6)
+              ..lineTo(18.8, 9.8)
+              ..moveTo(10, 20.6)
+              ..lineTo(10, 14.6)
+              ..lineTo(14, 14.6)
+              ..lineTo(14, 20.6),
             p);
     }
   }
@@ -1782,6 +1859,194 @@ class TactileNameDialog extends StatelessWidget {
   }
 }
 
+/// A confirm modal body: title, a line of text, Cancel and a confirm slab.
+class TactileConfirmDialog extends StatelessWidget {
+  const TactileConfirmDialog({
+    super.key,
+    required this.title,
+    this.message,
+    required this.confirmLabel,
+    required this.onCancel,
+    required this.onConfirm,
+  });
+
+  final String title;
+  final String? message;
+  final String confirmLabel;
+  final VoidCallback onCancel;
+  final VoidCallback onConfirm;
+
+  @override
+  Widget build(BuildContext context) {
+    return TactilePanel(
+      key: const ValueKey('tactile-confirm-dialog'),
+      padding: const EdgeInsets.fromLTRB(20, 20, 20, 18),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TactileDialogTitle(title),
+          if (message != null) ...[
+            const SizedBox(height: 10),
+            Text(
+              message!,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontFamily: GameVisuals.fontFamily,
+                fontSize: 16,
+                height: 1.2,
+                color: TactilePalette.ink.withValues(alpha: 0.8),
+                decoration: TextDecoration.none,
+              ),
+            ),
+          ],
+          const SizedBox(height: 20),
+          Row(
+            children: [
+              Expanded(
+                child: TactileSlabButton(
+                  key: const ValueKey('tactile-confirm-cancel'),
+                  label: 'Cancel',
+                  onPressed: onCancel,
+                  color: TactilePalette.playLavender,
+                  height: 52,
+                  fontSize: 18,
+                  depth: 6,
+                  radius: 16,
+                  outline: 3,
+                  cssShine: true,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TactileSlabButton(
+                  key: const ValueKey('tactile-confirm-ok'),
+                  label: confirmLabel,
+                  onPressed: onConfirm,
+                  color: TactilePalette.playSeafoam,
+                  height: 52,
+                  fontSize: 18,
+                  depth: 6,
+                  radius: 16,
+                  outline: 3,
+                  cssShine: true,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Irodoku's dice New Game control in Tactile ink: a die face that shows a new
+/// random number and gives a quick rotational shake each time it is pressed.
+class TactileDiceButton extends StatefulWidget {
+  const TactileDiceButton({super.key, required this.onPressed, this.size = 18, this.tooltip = 'New trial'});
+  final VoidCallback? onPressed;
+  final double size;
+  final String tooltip;
+
+  @override
+  State<TactileDiceButton> createState() => _TactileDiceButtonState();
+}
+
+class _TactileDiceButtonState extends State<TactileDiceButton> with SingleTickerProviderStateMixin {
+  late final AnimationController _shake;
+  late final Animation<double> _turns;
+  int _number = 1;
+  final _random = Random();
+
+  @override
+  void initState() {
+    super.initState();
+    _shake = AnimationController(vsync: this, duration: const Duration(milliseconds: 280));
+    _turns = TweenSequence<double>([
+      TweenSequenceItem(tween: Tween(begin: 0, end: 0.08), weight: 1),
+      TweenSequenceItem(tween: Tween(begin: 0.08, end: -0.08), weight: 1),
+      TweenSequenceItem(tween: Tween(begin: -0.08, end: 0.05), weight: 1),
+      TweenSequenceItem(tween: Tween(begin: 0.05, end: -0.03), weight: 1),
+      TweenSequenceItem(tween: Tween(begin: -0.03, end: 0), weight: 1),
+    ]).animate(CurvedAnimation(parent: _shake, curve: Curves.linear));
+  }
+
+  @override
+  void dispose() {
+    _shake.dispose();
+    super.dispose();
+  }
+
+  void _tap() {
+    final onPressed = widget.onPressed;
+    if (onPressed == null) return;
+    MenuSound.play();
+    _shake.forward(from: 0);
+    setState(() => _number = _random.nextInt(6) + 1);
+    onPressed();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: widget.tooltip,
+      child: GestureDetector(
+        key: const ValueKey('tactile-dice-button'),
+        behavior: HitTestBehavior.opaque,
+        onTap: _tap,
+        child: Padding(
+          padding: const EdgeInsets.all(7),
+          child: RotationTransition(
+            turns: _turns,
+            child: SizedBox(
+              width: widget.size,
+              height: widget.size,
+              child: CustomPaint(painter: _DiceFacePainter(number: _number, color: TactilePalette.ink)),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DiceFacePainter extends CustomPainter {
+  _DiceFacePainter({required this.number, required this.color});
+  final int number;
+  final Color color;
+
+  static const List<List<Offset>> _dots = [
+    [Offset(0.5, 0.5)],
+    [Offset(0.2, 0.2), Offset(0.8, 0.8)],
+    [Offset(0.2, 0.2), Offset(0.5, 0.5), Offset(0.8, 0.8)],
+    [Offset(0.2, 0.2), Offset(0.8, 0.2), Offset(0.2, 0.8), Offset(0.8, 0.8)],
+    [Offset(0.2, 0.2), Offset(0.8, 0.2), Offset(0.5, 0.5), Offset(0.2, 0.8), Offset(0.8, 0.8)],
+    [Offset(0.2, 0.2), Offset(0.2, 0.5), Offset(0.2, 0.8), Offset(0.8, 0.2), Offset(0.8, 0.5), Offset(0.8, 0.8)],
+  ];
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final stroke = size.shortestSide * 0.09;
+    final inset = stroke / 2;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(inset, inset, size.width - stroke, size.height - stroke),
+        Radius.circular(size.shortestSide * 0.18),
+      ),
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = stroke,
+    );
+    final dot = Paint()..color = color;
+    for (final pos in _dots[number.clamp(1, 6) - 1]) {
+      canvas.drawCircle(Offset(pos.dx * size.width, pos.dy * size.height), size.width * 0.1, dot);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DiceFacePainter old) => old.number != number || old.color != color;
+}
 /// The soft grey used for used chips, a waiting slab and the defeat Next Game.
 const Color kTactileUsedGrey = Color(0xFFB9B3C6);
 
@@ -1974,23 +2239,65 @@ class TactileMenuField<T> extends StatelessWidget {
 }
 
 /// A labelled on/off row: a chunky ink-bordered square that fills sky with an
-/// ink tick when on. Replaces Material's CheckboxListTile in Tactile.
-class TactileCheckRow extends StatelessWidget {
-  const TactileCheckRow({super.key, required this.label, required this.value, required this.onChanged});
+/// ink tick when on. Replaces Material's CheckboxListTile in Tactile. Pressing
+/// it sinks the box a couple of pixels into its hard shadow, then it springs back.
+class TactileCheckRow extends StatefulWidget {
+  const TactileCheckRow({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.onChanged,
+    this.activeColor = TactilePalette.sky,
+    this.checkColor = TactilePalette.ink,
+    this.speed = 1.0,
+  });
   final String label;
   final bool value;
   final ValueChanged<bool> onChanged;
 
+  /// Box fill when on.
+  final Color activeColor;
+
+  /// Tick colour when on.
+  final Color checkColor;
+
+  /// How fast the press dip plays: 1.5 is 50% faster.
+  final double speed;
+
+  @override
+  State<TactileCheckRow> createState() => _TactileCheckRowState();
+}
+
+class _TactileCheckRowState extends State<TactileCheckRow> {
+  bool _down = false;
+  int _pressToken = 0;
+
+  /// Lets go of the press, but never before the dip has been visible for a beat,
+  /// so a quick tap still reads as a press.
+  void _release() {
+    final token = ++_pressToken;
+    Future.delayed(Duration(milliseconds: (110 / widget.speed).round()), () {
+      if (mounted && token == _pressToken) setState(() => _down = false);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    const dip = 2.0;
     return Semantics(
-      checked: value,
-      label: label,
+      checked: widget.value,
+      label: widget.label,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
+        onTapDown: (_) {
+          _pressToken++;
+          setState(() => _down = true);
+        },
+        onTapCancel: _release,
+        onTapUp: (_) => _release(),
         onTap: () {
           MenuSound.play();
-          onChanged(!value);
+          widget.onChanged(!widget.value);
         },
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
@@ -1998,7 +2305,7 @@ class TactileCheckRow extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  label,
+                  widget.label,
                   style: const TextStyle(
                     fontFamily: GameVisuals.fontFamily,
                     fontSize: 16,
@@ -2007,17 +2314,20 @@ class TactileCheckRow extends StatelessWidget {
                   ),
                 ),
               ),
-              Container(
+              AnimatedContainer(
                 key: const ValueKey('tactile-check-box'),
+                duration: Duration(milliseconds: (70 / widget.speed).round()),
+                curve: Curves.easeOut,
+                transform: Matrix4.translationValues(0, _down ? dip : 0, 0),
                 width: 30,
                 height: 30,
                 decoration: BoxDecoration(
-                  color: value ? TactilePalette.sky : kTactileFieldFill,
+                  color: widget.value ? widget.activeColor : kTactileFieldFill,
                   borderRadius: BorderRadius.circular(9),
                   border: Border.all(color: TactilePalette.ink, width: 3),
-                  boxShadow: const [BoxShadow(color: TactilePalette.ink, offset: Offset(0, 3))],
+                  boxShadow: [BoxShadow(color: TactilePalette.ink, offset: Offset(0, _down ? 3 - dip : 3))],
                 ),
-                child: value ? const Icon(Icons.check, size: 20, color: TactilePalette.ink) : null,
+                child: widget.value ? Icon(Icons.check, size: 20, color: widget.checkColor) : null,
               ),
               const SizedBox(width: 4),
             ],
@@ -2027,7 +2337,6 @@ class TactileCheckRow extends StatelessWidget {
     );
   }
 }
-
 /// Tactile Time's Up (Arcade) result: banner, stat panel and a Try Again slab.
 class TactileArcadeResult extends StatelessWidget {
   const TactileArcadeResult({

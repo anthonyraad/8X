@@ -57,6 +57,37 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   int trialWins = 0;
   int trialBestStreak = 0;
   bool showUnlocks = false;
+  /// Versus Mode's Lucky Mode checkbox. Off by default; does nothing yet.
+  bool luckyMode = false;
+
+  /// The room being played is in Lucky Mode (decided by whoever created it).
+  bool roomLucky = false;
+
+  /// Lucky Mode's charmed and hexed card ranks for the current game.
+  String? luckyCharmed;
+  String? luckyHexed;
+
+  /// Tag appended to the next move sent to Firebase ("Hexed!" or "Charmed!").
+  String? _luckyTag;
+
+  /// Prize cards to take off the opponent with the next move sent (Hexed).
+  int _pendingOpponentPrizePenalty = 0;
+
+  /// Activity-log length already checked for an opponent Hexed play.
+  int _luckyAckedLogLength = -1;
+
+  /// Prize cards each side starts with in a multiplayer game.
+  int get _multiplayerStocks => roomLucky ? kLuckyStocks : 3;
+
+  /// The cursed card right now: the Hexed trial's card, or Lucky Mode's.
+  String? get _activeHexedRank => gameMode == 'trials'
+      ? hexedRank(_trial)
+      : (gameMode == 'human' && roomLucky ? luckyHexed : null);
+
+  /// The blessed card right now: the Charmed trial's card, or Lucky Mode's.
+  String? get _activeCharmedRank => gameMode == 'trials'
+      ? charmedRank(_trial)
+      : (gameMode == 'human' && roomLucky ? luckyCharmed : null);
   String unlocksTab = 'cardbacks';
   Set<String> unlockedInversions = {};
   String? equippedCard;
@@ -428,6 +459,21 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('volumeEnabled', volumeEnabled);
+    } catch (e) {}
+  }
+
+  Future<void> _loadLuckyMode() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getBool('luckyMode');
+      if (saved != null && mounted) setState(() => luckyMode = saved);
+    } catch (e) {}
+  }
+
+  Future<void> _saveLuckyMode() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('luckyMode', luckyMode);
     } catch (e) {}
   }
 
@@ -1391,6 +1437,7 @@ void _checkAndUpdateHighScore() {
 
       roomCode = code;
       isHost = true;
+      roomLucky = luckyMode;
       final roomRef = FirebaseDatabase.instance.ref('rooms/$code');
       print('QP: CREATE_START room=$code playerId=$playerId');
 
@@ -1418,6 +1465,7 @@ void _checkAndUpdateHighScore() {
         'players': {playerId!: true},
         'gameState': 'waiting',
         'isQuickMatch': true, // Mark as quick match room
+        'luckyMode': luckyMode,
         'createdAt': now,
         'turn': playerId,
         'field': [],
@@ -1525,6 +1573,7 @@ void _checkAndUpdateHighScore() {
 
       roomCode = code;
       isHost = false;
+      roomLucky = room['luckyMode'] == true;
       final hostId = room['host']?.toString();
       if (hostId != null && hostId != playerId) opponentId = hostId;
 
@@ -1602,6 +1651,7 @@ void _checkAndUpdateHighScore() {
       _generatePlayerId();
       roomCode = _generateRoomCode();
       isHost = true;
+      roomLucky = luckyMode;
       gameMode = 'human';
 
       final DatabaseReference roomRef =
@@ -1612,6 +1662,7 @@ void _checkAndUpdateHighScore() {
         'host': playerId,
         'players': {playerId!: true},
         'gameState': 'waiting',
+        'luckyMode': luckyMode,
         'turn': playerId,
         'field': [],
         'activityLog': [],
@@ -1694,6 +1745,7 @@ void _checkAndUpdateHighScore() {
       }
 
       final data = snapshot.value as Map<dynamic, dynamic>;
+      roomLucky = data['luckyMode'] == true;
       final players = data['players'] as Map<dynamic, dynamic>? ?? {};
 
       if (players.length >= 2) {
@@ -1841,6 +1893,7 @@ void _checkAndUpdateHighScore() {
 
         final gameState = data['gameState'] as String?;
         final players = data['players'] as Map<dynamic, dynamic>? ?? {};
+        roomLucky = data['luckyMode'] == true;
         if (isHost && (players.length == 2 || gameState == 'playing')) {
           print('QP: HOST_ON_VALUE room=$roomCode gameState=$gameState players=${players.length}');
         }
@@ -2012,8 +2065,13 @@ void _checkAndUpdateHighScore() {
       final playmatAsset = nextPlaymat.backgrounds[nextPlaymat.index];
       if (mounted) setState(() => _applySharedPlaymat(playmatAsset));
 
+      // Lucky Mode deals 4 prize cards a side and rolls a charmed and a hexed card.
+      final stocks = roomLucky ? kLuckyStocks : 3;
+      final lucky = roomLucky ? rollLuckyCards(Random()) : null;
+
       // Initialize complete game state with modifier assignments
       final updates = {
+        'lucky': lucky == null ? null : {'charmed': lucky.charmed, 'hexed': lucky.hexed},
         'playmat': playmatAsset,
         'gameState': 'playing',
         'turn': gameFirstPlayer,
@@ -2030,20 +2088,20 @@ void _checkAndUpdateHighScore() {
         },
         // CRITICAL: Store modifier assignments so both players can see them
         'modifierAssignments': sanitizedAssignments,
-        'playerHands/$playerId': playerDeck.sublist(3, 5),
-        'playerHands/$opponentId': opponentDeck.sublist(3, 5),
-        'playerPrizeCards/$playerId': playerDeck.sublist(0, 3),
-        'playerPrizeCards/$opponentId': opponentDeck.sublist(0, 3),
-        'playerDrawPiles/$playerId': playerDeck.sublist(5),
-        'playerDrawPiles/$opponentId': opponentDeck.sublist(5),
+        'playerHands/$playerId': playerDeck.sublist(stocks, stocks + 2),
+        'playerHands/$opponentId': opponentDeck.sublist(stocks, stocks + 2),
+        'playerPrizeCards/$playerId': playerDeck.sublist(0, stocks),
+        'playerPrizeCards/$opponentId': opponentDeck.sublist(0, stocks),
+        'playerDrawPiles/$playerId': playerDeck.sublist(stocks + 2),
+        'playerDrawPiles/$opponentId': opponentDeck.sublist(stocks + 2),
         'handSizes/$playerId': 2,
         'handSizes/$opponentId': 2,
         'maxHandSizes/$playerId': 2,
         'maxHandSizes/$opponentId': 2,
-        'prizeCardCounts/$playerId': 3,
-        'prizeCardCounts/$opponentId': 3,
-        'drawPileSizes/$playerId': playerDeck.sublist(5).length,
-        'drawPileSizes/$opponentId': opponentDeck.sublist(5).length,
+        'prizeCardCounts/$playerId': stocks,
+        'prizeCardCounts/$opponentId': stocks,
+        'drawPileSizes/$playerId': playerDeck.sublist(stocks + 2).length,
+        'drawPileSizes/$opponentId': opponentDeck.sublist(stocks + 2).length,
         'playerModifiers/$playerId': myModifiersSanitized,
         'playerModifiers/$opponentId': oppModifiersSanitized,
         'lastTimeoutPenalty': null,
@@ -2118,6 +2176,12 @@ void _checkAndUpdateHighScore() {
               : (rawFieldAce is num ? rawFieldAce.toInt() : null))
           : null;
       final players = data['players'] as Map<dynamic, dynamic>? ?? {};
+
+      // Lucky Mode: the room's charmed and hexed cards for this game.
+      roomLucky = data['luckyMode'] == true;
+      final luckyData = data['lucky'] as Map<dynamic, dynamic>?;
+      luckyCharmed = !roomLucky ? null : luckyData == null ? null : luckyData['charmed']?.toString();
+      luckyHexed = !roomLucky ? null : luckyData == null ? null : luckyData['hexed']?.toString();
 
       // CRITICAL FIX: Read modifier assignments from Firebase
       final modifierAssignments =
@@ -2436,9 +2500,10 @@ void _checkAndUpdateHighScore() {
           if (playerHand.isEmpty) {
             // First time setup
             playerDeck = myDeck;
-            playerHand = List<String>.from(myDeck.sublist(3, 5));
-            playerPrizeCards = List<String>.from(myDeck.sublist(0, 3));
-            playerDrawPile = List<String>.from(myDeck.sublist(5));
+            final stocks = _multiplayerStocks;
+            playerHand = List<String>.from(myDeck.sublist(stocks, stocks + 2));
+            playerPrizeCards = List<String>.from(myDeck.sublist(0, stocks));
+            playerDrawPile = List<String>.from(myDeck.sublist(stocks + 2));
           }
         }
 
@@ -2450,11 +2515,12 @@ void _checkAndUpdateHighScore() {
           if (opponentActualHand.isEmpty) {
             // First time setup
             opponentDeck = opponentDeckData;
+            final oppStocks = _multiplayerStocks;
             opponentActualHand =
-                List<String>.from(opponentDeckData.sublist(3, 5));
-            opponentPrizeCards = List.generate(3, (_) => 'cardback');
+                List<String>.from(opponentDeckData.sublist(oppStocks, oppStocks + 2));
+            opponentPrizeCards = List.generate(oppStocks, (_) => 'cardback');
             opponentActualDrawPile =
-                List<String>.from(opponentDeckData.sublist(5));
+                List<String>.from(opponentDeckData.sublist(oppStocks + 2));
           }
         }
 
@@ -2487,6 +2553,36 @@ void _checkAndUpdateHighScore() {
             }
           }
           // DO NOT regenerate if count is smaller - that means cards were legitimately lost
+        }
+
+        // Lucky Mode: Firebase drops an emptied list, so a Hexed play that takes
+        // my last prize card only shows in the count. Follow the count down.
+        if (roomLucky && prizeCardCounts[playerId] is int) {
+          final expectedCount = prizeCardCounts[playerId] as int;
+          if (expectedCount < playerPrizeCards.length) {
+            playerPrizeCards = playerPrizeCards.sublist(0, expectedCount);
+          }
+        }
+
+        // Lucky Mode: the opponent played the hexed card without a double/half,
+        // so a prize card came off me. Give it the point cue.
+        if (roomLucky &&
+            opponentId != null &&
+            activityLogData.isNotEmpty &&
+            activityLogData.length != _luckyAckedLogLength) {
+          _luckyAckedLogLength = activityLogData.length;
+          final lastMove = activityLogData.last.toString();
+          if (lastMove.startsWith('$opponentId played:') && lastMove.contains('(Hexed!)')) {
+            _showPrizeWinShine = true;
+            if (playerPrizeCards.isNotEmpty) {
+              Future.delayed(const Duration(milliseconds: 100), () {
+                if (mounted) playPrizeCardSound();
+              });
+            }
+            Future.delayed(const Duration(milliseconds: 800), () {
+              if (mounted) setState(() => _showPrizeWinShine = false);
+            });
+          }
         }
 
         if (playerDrawPilesData.containsKey(playerId)) {
@@ -2852,6 +2948,7 @@ void _checkAndUpdateHighScore() {
     // CRITICAL FIX: Reset local game state for non-host before processing new game
     // This clears old field, cards, modifiers, etc.
     field = [];
+    _luckyAckedLogLength = -1;
     fieldPlayedByPlayer = [];
     activityLog.clear();
     fieldAceValue = null;
@@ -2926,6 +3023,9 @@ void _checkAndUpdateHighScore() {
 
       activityMessage +=
           ' (${activityLogColor == Colors.greenAccent ? 'winning' : 'normal'})';
+      // Lucky Mode: flag a Hexed or Charmed play so both players see it.
+      final luckyTag = _luckyTag;
+      if (luckyTag != null) activityMessage += ' ($luckyTag)';
 
       final DatabaseReference roomRef =
           FirebaseDatabase.instance.ref('rooms/$roomCode');
@@ -2981,6 +3081,17 @@ void _checkAndUpdateHighScore() {
             (data['prizeCardCounts'] as Map)[playerId!] =
                 playerPrizeCards.length;
             (data['drawPileSizes'] as Map)[playerId!] = playerDrawPile.length;
+
+            // Lucky Mode, Hexed: the opponent's prize cards drop, as a timeout does.
+            if (_pendingOpponentPrizePenalty > 0 && opponentId != null) {
+              final oppPrizes = List<dynamic>.from(
+                  ((data['playerPrizeCards'] as Map)[opponentId] as List<dynamic>?) ?? const []);
+              for (var i = 0; i < _pendingOpponentPrizePenalty && oppPrizes.isNotEmpty; i++) {
+                oppPrizes.removeLast();
+              }
+              (data['playerPrizeCards'] as Map)[opponentId!] = oppPrizes;
+              (data['prizeCardCounts'] as Map)[opponentId!] = oppPrizes.length;
+            }
 
             // FIX: Sanitize modifier keys before saving to Firebase
             Map<String, bool> sanitizedModifiers = {};
@@ -3049,6 +3160,8 @@ void _checkAndUpdateHighScore() {
     } finally {
       _isUpdatingFirebase = false;
       appliedModifier = null;
+      _luckyTag = null;
+      _pendingOpponentPrizePenalty = 0;
     }
   }
 
@@ -3442,6 +3555,7 @@ void _checkAndUpdateHighScore() {
       index >= 0 && index < fieldPlayedByPlayer.length && fieldPlayedByPlayer[index];
 
   void _resetGameState() {
+    _luckyAckedLogLength = -1;
     field = [];
     fieldPlayedByPlayer = [];
     activityLog.clear();
@@ -3723,19 +3837,34 @@ void _checkAndUpdateHighScore() {
     if (playerHand.length > playerMaxHandSize) playerMaxHandSize = playerHand.length;
   }
 
-  /// Hexed trial: playing the cursed card without a successful double/half
-  /// hands the OTHER side a point (one of their prize cards is removed), for
-  /// the player and the opponent alike. If that was their last prize card,
-  /// checkForWin() ends the game on the spot. The very first play has no
-  /// target to hit, so it never reaches here.
+  @visibleForTesting
+  void applyHexedPenaltyForTest(List<String> cards, bool forPlayer) =>
+      _applyHexedPenalty(cards, forPlayer: forPlayer);
+
+  @visibleForTesting
+  void applyCharmBonusForTest(List<String> cards, bool forPlayer) =>
+      _applyCharmBonus(cards, forPlayer: forPlayer);
+
+  /// Hexed (trial or Lucky Mode): playing the cursed card without a successful
+  /// double/half hands the OTHER side a point (one of their prize cards is
+  /// removed), for the player and the opponent alike. If that was their last
+  /// prize card, checkForWin() ends the game on the spot. The very first play
+  /// has no target to hit, so it never reaches here. In a Lucky Mode room the
+  /// opponent's side of this is written to Firebase with the move.
   void _applyHexedPenalty(List<String> cards, {required bool forPlayer}) {
-    if (gameMode != 'trials' || !hexedPlayPenalized(_trial, cards)) return;
+    final hexed = _activeHexedRank;
+    if (hexed == null || !cards.contains(hexed)) return;
     final victimGains = forPlayer ? opponentPrizeCards : playerPrizeCards;
     if (victimGains.isEmpty) return;
     victimGains.removeLast();
     HapticFeedback.heavyImpact();
-    activityLog.add('Hexed!');
-    activityLogColor = forPlayer ? Colors.redAccent : Colors.greenAccent;
+    if (gameMode == 'human') {
+      _luckyTag = 'Hexed!';
+      _pendingOpponentPrizePenalty++;
+    } else {
+      activityLog.add('Hexed!');
+      activityLogColor = forPlayer ? Colors.redAccent : Colors.greenAccent;
+    }
     // Same cue as a normal point, but not on the final prize card (the win/loss
     // sound covers that).
     if (forPlayer) {
@@ -3758,18 +3887,23 @@ void _checkAndUpdateHighScore() {
       });
     });
   }
-  /// Charmed trial: a scoring play with the blessed card is worth 2 points, so a
-  /// second prize card goes. Same for the player and the opponent. Call it right
-  /// after the normal prize card is removed.
+
+  /// Charmed (trial or Lucky Mode): a scoring play with the blessed card is
+  /// worth 2 points, so a second prize card goes. Same for the player and the
+  /// opponent. Call it right after the normal prize card is removed.
   void _applyCharmBonus(List<String> cards, {required bool forPlayer}) {
-    if (gameMode != 'trials' || !charmedPlayDoubled(_trial, cards)) return;
+    final charmed = _activeCharmedRank;
+    if (charmed == null || !cards.contains(charmed)) return;
     final prizes = forPlayer ? playerPrizeCards : opponentPrizeCards;
     if (prizes.isEmpty) return;
     prizes.removeLast();
-    activityLog.add('Charmed!');
-    activityLogColor = forPlayer ? Colors.greenAccent : Colors.redAccent;
+    if (gameMode == 'human') {
+      _luckyTag = 'Charmed!';
+    } else {
+      activityLog.add('Charmed!');
+      activityLogColor = forPlayer ? Colors.greenAccent : Colors.redAccent;
+    }
   }
-
   bool _trialObjectiveMet() {
     final spec = _trial;
     if (spec == null) return true;
@@ -4098,6 +4232,93 @@ void _checkAndUpdateHighScore() {
     );
   }
 
+  /// Lucky Mode's top-right chip: "Charmed 3" over "Hexed 7", card values deep purple.
+  Widget _buildLuckyChip() {
+    const valueStyle = TextStyle(color: Colors.deepPurple);
+    return TactilePanel(
+      key: const ValueKey('tactile-lucky-chip'),
+      radius: 16,
+      depth: 5,
+      outline: 3,
+      color: TactilePalette.cream,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 210),
+        child: Text.rich(
+          TextSpan(children: [
+            const TextSpan(text: 'Charmed '),
+            TextSpan(text: hexedCardLabel(luckyCharmed ?? ''), style: valueStyle),
+            const TextSpan(text: '\nHexed '),
+            TextSpan(text: hexedCardLabel(luckyHexed ?? ''), style: valueStyle),
+          ]),
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontFamily: GameVisuals.fontFamily,
+            fontSize: 13,
+            height: 1.35,
+            fontWeight: FontWeight.w800,
+            color: TactilePalette.ink,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The trial chip's dice: on a run's first game it re-rolls straight away;
+  /// mid-streak it asks first, since a new trial starts a new run.
+  void _onTrialDicePressed() {
+    if (gameMode != 'trials' || _trial == null) return;
+    if (trialsStreak == 0) {
+      _rerollTrial();
+      return;
+    }
+    _confirmNewTrialRun();
+  }
+
+  /// Rolls a fresh trial for a new run, avoiding the one already on screen.
+  void _rerollTrial() {
+    final current = _trial?.label;
+    var spec = TrialSpec.roll(Random());
+    for (var i = 0; i < 12 && spec.label == current; i++) {
+      spec = TrialSpec.roll(Random());
+    }
+    loadTrial(spec, streak: 0);
+  }
+
+  /// The open "Start new run?" modal's context, so a game over behind it can
+  /// close it and leave the game over screen showing.
+  BuildContext? _newRunDialogContext;
+
+  Future<void> _confirmNewTrialRun() async {
+    if (_newRunDialogContext != null) return;
+    // The clock keeps running while the question is open.
+    final confirmed = await showTactileDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        _newRunDialogContext = ctx;
+        return TactileConfirmDialog(
+          title: 'Start new run?',
+          confirmLabel: 'Start',
+          onCancel: () => Navigator.of(ctx).pop(false),
+          onConfirm: () => Navigator.of(ctx).pop(true),
+        );
+      },
+    );
+    _newRunDialogContext = null;
+    if (!mounted || gameOver) return;
+    if (confirmed == true) _rerollTrial();
+  }
+
+  /// Closes the "Start new run?" modal once the game has ended behind it.
+  void _closeNewRunDialogIfGameOver() {
+    final ctx = _newRunDialogContext;
+    if (ctx == null || !gameOver) return;
+    _newRunDialogContext = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (ctx.mounted) Navigator.of(ctx).pop(false);
+    });
+  }
+
   Widget _buildTrialChip() {
     final label = _trial?.label ?? '';
     return TactilePanel(
@@ -4158,6 +4379,12 @@ void _checkAndUpdateHighScore() {
       playerCardbackAssets = {};
       playerEquippedCards = {};
       playerNames = {};
+      roomLucky = false;
+      luckyCharmed = null;
+      luckyHexed = null;
+      _luckyTag = null;
+      _pendingOpponentPrizePenalty = 0;
+      _luckyAckedLogLength = -1;
     });
   }
 
@@ -4309,6 +4536,7 @@ void _checkAndUpdateHighScore() {
       });
     });
     _loadVolumeSetting();
+    _loadLuckyMode();
     // Load saved default difficulty and apply it to the selector immediately
     _loadDefaultDifficulty().then((_) {
       setState(() {
@@ -5871,13 +6099,15 @@ void _handleSwipeUpModifier(String modifierType) async {
       final token = _dealSoundToken;
       // Arcade has its own deal sound and starts it immediately.
       final isArcade = gameMode == 'arcade';
+      // Lucky Mode multiplayer uses the Trials deal sound.
+      final isLucky = gameMode == 'human' && roomLucky;
       final soundAsset = switch (gameMode) {
         'arcade' => 'sounds/carddeal2.mp3',
         'trials' => 'sounds/carddeal3.mp3',
-        _ => 'sounds/carddeal.mp3',
+        _ => isLucky ? 'sounds/carddeal3.mp3' : 'sounds/carddeal.mp3',
       };
-      // Only the regular-game deal sound is toned down; arcade and trials stay full.
-      final dealGain = (gameMode == 'arcade' || gameMode == 'trials') ? 1.0 : 0.7;
+      // Only the regular-game deal sound is toned down; arcade, trials and Lucky stay full.
+      final dealGain = (gameMode == 'arcade' || gameMode == 'trials' || isLucky) ? 1.0 : 0.7;
       // Valid only while this exact deal is still the one on screen.
       bool stale() =>
           token != _dealSoundToken ||
@@ -9376,7 +9606,20 @@ void _instantPlayCard(int index) async {
                     ),
                   ],
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 10),
+                TactileCheckRow(
+                  key: const ValueKey('tactile-versus-lucky'),
+                  label: 'H3x Mode',
+                  value: luckyMode,
+                  activeColor: TactilePalette.indigo,
+                  checkColor: TactilePalette.cream,
+                  speed: 1.5,
+                  onChanged: (v) {
+                    setState(() => luckyMode = v);
+                    _saveLuckyMode();
+                  },
+                ),
+                const SizedBox(height: 4),
                 _tactileLinkButton('Cancel', _cancelRoomSelection),
               ],
             ),
@@ -9967,8 +10210,9 @@ Widget build(BuildContext context) {
   // The deal sound belongs to a game on screen; never let it outlive that.
   if (showInitialOverlay && _dealPlayer != null) _stopDealSound();
   // Hexed trial: tell every card face which card is cursed (none on the menu).
-  HexedCard.rank = (gameMode == 'trials' && !showInitialOverlay) ? hexedRank(_trial) : null;
-  CharmedCard.rank = (gameMode == 'trials' && !showInitialOverlay) ? charmedRank(_trial) : null;
+  _closeNewRunDialogIfGameOver();
+  HexedCard.rank = showInitialOverlay ? null : _activeHexedRank;
+  CharmedCard.rank = showInitialOverlay ? null : _activeCharmedRank;
   final screenSize = MediaQuery.of(context).size;
   final screenWidth = screenSize.width;
   final screenHeight = screenSize.height;
@@ -11141,7 +11385,26 @@ Widget build(BuildContext context) {
               Positioned(
                 top: isMobile ? 18 : 28,
                 right: isMobile ? 20 : 30,
-                child: _buildTrialChip(),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    TactileDiceButton(onPressed: _onTrialDicePressed),
+                    const SizedBox(width: 2),
+                    _buildTrialChip(),
+                  ],
+                ),
+              ),
+            if (GameVisuals.isTactile &&
+                gameMode == 'human' &&
+                roomLucky &&
+                luckyCharmed != null &&
+                luckyHexed != null &&
+                !showInitialOverlay)
+              Positioned(
+                top: isMobile ? 18 : 28,
+                right: isMobile ? 20 : 30,
+                child: _buildLuckyChip(),
               ),
           // Settings icon (only on initial overlay)
           if (showInitialOverlay && GameVisuals.isTactile)
@@ -11581,9 +11844,17 @@ Widget build(BuildContext context) {
 if (!showInitialOverlay && !isTutorialActive)
   Positioned(
     // Nudge slightly to vertically align with the win-streak widget
-    bottom: isMobile ? 20 : 32,
+    bottom: isMobile ? (GameVisuals.isTactile ? 12 : 20) : 32,
     left: isMobile ? 14 : 30,
-    child: IconButton(
+    child: GameVisuals.isTactile
+        ? TactileIconSlab(
+            key: const ValueKey('tactile-game-home'),
+            glyph: TactileGlyphIcon.home,
+            tooltip: 'Exit to Menu',
+            size: 35.7,
+            onPressed: _handleGlobalExit,
+          )
+        : IconButton(
       icon: Icon(
         Icons.home_filled,
         shadows: const [

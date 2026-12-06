@@ -293,6 +293,44 @@ void main() {
     });
   });
 
+  group('Lucky Mode', () {
+    test('deals four prize cards and rolls a pair from the 14 cards', () {
+      expect(kLuckyStocks, 4);
+      final rng = Random(7);
+      var same = false;
+      for (var i = 0; i < 400; i++) {
+        final r = rollLuckyCards(rng);
+        expect(TrialSpec.uniqueCardRanks, contains(r.charmed));
+        expect(TrialSpec.uniqueCardRanks, contains(r.hexed));
+        if (r.charmed == r.hexed) same = true;
+      }
+      expect(same, isTrue);
+    });
+
+    testWidgets('a card both charmed and hexed is painted split', (tester) async {
+      HexedCard.rank = '5';
+      CharmedCard.rank = '5';
+      addTearDown(() {
+        HexedCard.rank = null;
+        CharmedCard.rank = null;
+      });
+      Future<bool?> splitFor(String value) async {
+        await tester.pumpWidget(MaterialApp(
+          home: SizedBox(width: 88, height: 126, child: TactileCardFace(value: value)),
+        ));
+        final painters = tester
+            .widgetList<CustomPaint>(find.byType(CustomPaint))
+            .map((c) => c.painter)
+            .where((p) => p.runtimeType.toString() == '_CardFacePainter');
+        return painters.isEmpty ? null : (painters.first as dynamic).split as bool;
+      }
+
+      expect(await splitFor('5'), isTrue);
+      expect(await splitFor('6'), isFalse);
+      CharmedCard.rank = '6';
+      expect(await splitFor('5'), isFalse);
+    });
+  });
   group('Trials match', () {
     setUp(() {
       GameVisuals.current = VisualTheme.tactile;
@@ -790,6 +828,280 @@ void main() {
       }
       expect(colors.where((c) => c == TactilePalette.cream).length, 2);
       expect(colors.where((c) => c != TactilePalette.cream).length, 1);
+      await tearDownApp(tester);
+    });
+
+    Future<dynamic> startTrial(WidgetTester tester, TrialSpec spec) async {
+      await pumpHome(tester);
+      final st = game(tester);
+      st.loadTrial(spec);
+      await settleDeal(tester);
+      await tapSlab(tester, find.byKey(const ValueKey('tactile-trial-go')));
+      st.turnTimer?.cancel();
+      return st;
+    }
+
+    void setBoard(dynamic st, {required List<String> hand, required List<String> field}) {
+      st.playerHand
+        ..clear()
+        ..addAll(hand);
+      st.field
+        ..clear()
+        ..addAll(field);
+      st.fieldPlayedByPlayer
+        ..clear()
+        ..addAll(List.filled(field.length, false));
+      st.fieldAceValue = null;
+      st.isPlayerTurn = true;
+      st.setState(() {});
+    }
+
+    testWidgets('Hexed: playing the hexed card without a double/half scores for the opponent', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.hexed, card: '3'));
+      setBoard(st, hand: ['3', '5'], field: ['8']);
+      expect(st.opponentPrizeCards.length, 3);
+      st.selectedIndices
+        ..clear()
+        ..add(0);
+      await st.playSelectedCards();
+      expect(st.opponentPrizeCards.length, 2, reason: 'hexed 3 vs 8 is no double/half');
+      expect(st.playerPrizeCards.length, 3);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Hexed: a non-hexed invalid play, or a hexed double/half, costs nothing', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.hexed, card: '3'));
+      setBoard(st, hand: ['5', '6'], field: ['8']);
+      st.selectedIndices
+        ..clear()
+        ..add(0);
+      await st.playSelectedCards();
+      expect(st.opponentPrizeCards.length, 3);
+      expect(st.playerPrizeCards.length, 3);
+
+      setBoard(st, hand: ['4', '5'], field: ['8']);
+      st.selectedIndices
+        ..clear()
+        ..add(0);
+      await st.playSelectedCards();
+      expect(st.playerPrizeCards.length, 2, reason: '4 halves 8: a normal point');
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Hexed: the opponent last prize ends the game as a loss', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.hexed, card: '3'));
+      st.opponentPrizeCards
+        ..clear()
+        ..add('p');
+      setBoard(st, hand: ['3', '5'], field: ['8']);
+      st.selectedIndices
+        ..clear()
+        ..add(0);
+      await st.playSelectedCards();
+      expect(st.opponentPrizeCards, isEmpty);
+      expect(st.gameOver, isTrue);
+      expect(st.winner, isNot('player'));
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Charmed: a valid double/half with the charmed card scores two points', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.charmed, card: '4'));
+      setBoard(st, hand: ['4', '5'], field: ['8']);
+      st.selectedIndices
+        ..clear()
+        ..add(0);
+      await st.playSelectedCards();
+      expect(st.playerPrizeCards.length, 1);
+
+      // Another card halving the field is worth one, and an invalid charmed play nothing.
+      setBoard(st, hand: ['4', '5'], field: ['9']);
+      st.selectedIndices
+        ..clear()
+        ..add(0);
+      await st.playSelectedCards();
+      expect(st.playerPrizeCards.length, 1);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Lucky Mode: the chip names the pair and a prize card goes on a hexed play', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.threeCardHand));
+      st.gameMode = 'human';
+      st.roomLucky = true;
+      st.luckyCharmed = '3';
+      st.luckyHexed = 'a';
+      st.setState(() {});
+      await tester.pump();
+      final chip = find.byKey(const ValueKey('tactile-lucky-chip'));
+      expect(chip, findsOneWidget);
+      final text = tester.widget<Text>(find.descendant(of: chip, matching: find.byType(Text)));
+      expect(text.textSpan?.toPlainText(), 'Charmed 3\nHexed 1(4)');
+      expect(HexedCard.rank, 'a');
+      expect(CharmedCard.rank, '3');
+
+      // Hexed card played without scoring: the opponent loses a prize card.
+      final before = st.opponentPrizeCards.length;
+      st.playerHand
+        ..clear()
+        ..addAll(['a', '5']);
+      st.applyHexedPenaltyForTest(['a'], true);
+      expect(st.opponentPrizeCards.length, before - 1);
+      // Charmed card on a scoring play removes a second prize card.
+      final mine = st.playerPrizeCards.length;
+      st.applyCharmBonusForTest(['3'], true);
+      expect(st.playerPrizeCards.length, mine - 1);
+      st.gameMode = 'trials';
+      await tearDownApp(tester);
+    });
+    testWidgets('the trial dice re-rolls at once on a first game and asks first mid-streak', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.evens));
+      String chipLabel() {
+        final chip = find.byKey(const ValueKey('tactile-trial-chip'));
+        final text = tester.widget<Text>(find.descendant(of: chip, matching: find.byType(Text)));
+        return text.data ?? text.textSpan!.toPlainText();
+      }
+
+      final dice = find.byKey(const ValueKey('tactile-dice-button'));
+      expect(dice, findsOneWidget);
+      final first = chipLabel();
+      await tester.tap(dice);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Start new run?'), findsNothing);
+      expect(chipLabel(), isNot(first));
+      expect(st.trialsStreak, 0);
+
+      // Mid-streak: a prompt, Cancel keeps everything.
+      await tapSlab(tester, find.byKey(const ValueKey('tactile-trial-go')));
+      st.trialsStreak = 2;
+      st.setState(() {});
+      await tester.pump();
+      final keep = chipLabel();
+      await tester.tap(dice);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Start new run?'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('tactile-confirm-cancel')));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Start new run?'), findsNothing);
+      expect(st.trialsStreak, 2);
+      expect(chipLabel(), keep);
+
+      // Confirm starts a new random trial and a new run.
+      await tester.tap(dice);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.byKey(const ValueKey('tactile-confirm-ok')));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(st.trialsStreak, 0);
+      expect(chipLabel(), isNot(keep));
+      await tearDownApp(tester);
+    });
+    testWidgets('a game over behind the Start new run modal closes it and shows game over', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.evens));
+      st.trialsStreak = 2;
+      st.setState(() {});
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('tactile-dice-button')));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Start new run?'), findsOneWidget);
+      expect(find.text('Your streak of 2 will reset.'), findsNothing);
+
+      st.setState(() {
+        st.gameOver = true;
+        st.winner = 'miss';
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Start new run?'), findsNothing);
+      expect(st.trialsStreak, 2);
+      expect(st.gameOver, isTrue);
+      await tearDownApp(tester);
+    });
+    testWidgets('the in-game home button is a Tactile slab that still exits to the menu', (tester) async {
+      await startTrial(tester, const TrialSpec(TrialKind.evens));
+      final home = find.byKey(const ValueKey('tactile-game-home'));
+      expect(home, findsOneWidget);
+      expect(tester.getSize(home).width, closeTo(35.7, 0.01));
+      expect(find.byIcon(Icons.home_filled), findsNothing);
+      await tearDownApp(tester);
+    });
+    testWidgets('icon slabs press like the menu buttons: animate, then act', (tester) async {
+      var taps = 0;
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: TactileIconSlab(glyph: TactileGlyphIcon.home, onPressed: () => taps++),
+          ),
+        ),
+      ));
+      final gesture = await tester.startGesture(tester.getCenter(find.byType(TactileIconSlab)));
+      await tester.pump(const Duration(milliseconds: 50));
+      await gesture.up();
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(taps, 0, reason: 'the action waits for the squash');
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(taps, 1);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpWidget(const SizedBox());
+    });
+    testWidgets('3-card hand: both sides are dealt three and refill to three', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.threeCardHand));
+      expect(st.playerHand.length, 3);
+      expect(st.opponentHand.length, 3);
+      expect(st.opponentActualHand.length, 3);
+      expect(st.playerPrizeCards.length, 3);
+      setBoard(st, hand: [...st.playerHand], field: ['8']);
+      st.selectedIndices
+        ..clear()
+        ..add(0);
+      await st.playSelectedCards();
+      expect(st.playerHand.length, 3);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Single digits: the player deck is only 1-9 and the ace is locked as 1', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.singleDigits));
+      final all = <String>[...st.playerHand, ...st.playerDrawPile, ...st.playerPrizeCards];
+      expect(all.toSet().difference(TrialSpec.singleDigitRanks.toSet()), isEmpty);
+      expect(st.playerHand.length, 2);
+      expect(st.playerDeck.length, 34);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Versus has a Lucky Mode checkbox under Create and Join, off by default', (tester) async {
+      await pumpHome(tester);
+      await tapSlab(tester, find.byKey(const ValueKey('tactile-home-versus')));
+      final lucky = find.byKey(const ValueKey('tactile-versus-lucky'));
+      expect(lucky, findsOneWidget);
+      expect(find.text('H3x Mode'), findsOneWidget);
+      expect(game(tester).luckyMode, isFalse);
+      expect(
+        tester.getTopLeft(lucky).dy,
+        greaterThan(tester.getBottomLeft(find.text('Join')).dy),
+        reason: 'sits below the Create / Join row',
+      );
+      Color boxFill() {
+        final box = tester.widget<AnimatedContainer>(find.descendant(of: lucky, matching: find.byKey(const ValueKey('tactile-check-box'))));
+        return (box.decoration! as BoxDecoration).color!;
+      }
+
+      double boxDip() => tester
+          .widget<AnimatedContainer>(find.descendant(of: lucky, matching: find.byKey(const ValueKey('tactile-check-box'))))
+          .transform!
+          .getTranslation()
+          .y;
+
+      await tapSlab(tester, lucky);
+      expect(game(tester).luckyMode, isTrue);
+      expect(boxFill(), TactilePalette.indigo);
+      expect(boxDip(), 0, reason: 'the box springs back after a tap');
+      await tapSlab(tester, lucky);
+      expect(game(tester).luckyMode, isFalse);
+
+      // While held, the box sinks a little.
+      final press = await tester.startGesture(tester.getCenter(lucky));
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(boxDip(), inInclusiveRange(1, 3));
+      await press.up();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(boxDip(), 0);
       await tearDownApp(tester);
     });
 

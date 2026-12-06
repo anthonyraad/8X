@@ -73,8 +73,12 @@ class TactileCardFace extends StatelessWidget {
   Widget build(BuildContext context) {
     final label = tactileCardLabel(value, isJoker);
     // A hexed card (Hexed trial) wins over any equipped card variant.
-    final hexed = !inverted && HexedCard.matches(value, isJoker: isJoker);
-    final charmed = !inverted && !hexed && CharmedCard.matches(value, isJoker: isJoker);
+    final hexedMatch = !inverted && HexedCard.matches(value, isJoker: isJoker);
+    final charmedMatch = !inverted && CharmedCard.matches(value, isJoker: isJoker);
+    // Lucky Mode can curse and bless the same card: half black, half seafoam.
+    final both = hexedMatch && charmedMatch;
+    final hexed = hexedMatch && !both;
+    final charmed = !hexedMatch && charmedMatch || both;
     final showInverted = !hexed &&
         !charmed &&
         (inverted ||
@@ -102,7 +106,7 @@ class TactileCardFace extends StatelessWidget {
             Shadow(color: TactilePalette.ink, offset: Offset(-1 * s, 3.5 * s)),
           ];
           return CustomPaint(
-            painter: _CardFacePainter(scale: s, depth: depth, fill: fill, hexed: hexed, charmed: charmed),
+            painter: _CardFacePainter(scale: s, depth: depth, fill: fill, hexed: hexed, charmed: charmed, split: both),
             child: SizedBox(
               width: w,
               height: c.maxHeight,
@@ -229,12 +233,13 @@ class _Index extends StatelessWidget {
 }
 
 class _CardFacePainter extends CustomPainter {
-  _CardFacePainter({required this.scale, required this.depth, required this.fill, this.hexed = false, this.charmed = false});
+  _CardFacePainter({required this.scale, required this.depth, required this.fill, this.hexed = false, this.charmed = false, this.split = false});
   final double scale;
   final double depth;
   final Color fill;
   final bool hexed;
   final bool charmed;
+  final bool split;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -254,6 +259,7 @@ class _CardFacePainter extends CustomPainter {
               ? const Color(0x59FFFFFF)
               : const Color(0xCCFFFFFF),
       shade: (hexed || charmed) ? const Color(0x00000000) : const Color(0x38B2803C),
+      splitFill: split ? TactilePalette.hexedBlack : null,
     );
     // Inner keyline.
     final inner = RRect.fromLTRBR(6 * s, 6 * s, size.width - 6 * s, size.height - depth - 6 * s,
@@ -274,7 +280,7 @@ class _CardFacePainter extends CustomPainter {
   @override
   bool shouldRepaint(_CardFacePainter old) =>
       old.scale != scale || old.depth != depth || old.fill != fill ||
-      old.hexed != hexed || old.charmed != charmed;
+      old.hexed != hexed || old.charmed != charmed || old.split != split;
 }
 
 /// A locked slot in the Unlocks gallery: the plain cream slab and a lock.
