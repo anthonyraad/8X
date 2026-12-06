@@ -22,6 +22,14 @@ enum TrialKind {
   doublesOnly,
   halvesOnly,
   matchingOnly,
+  /// Only the cards 1-9, with the ace locked as 1.
+  singleDigits,
+  /// Both sides hold three cards instead of two.
+  threeCardHand,
+  /// One card is cursed: playing it without a double/half costs a point.
+  hexed,
+  /// One card is blessed: a successful double/half with it scores 2 points.
+  charmed,
 }
 
 class TrialSpec {
@@ -55,18 +63,27 @@ class TrialSpec {
   static const List<String> oddRanks = ['3', '5', '7', '9', 'j', 'k', 'a'];
   static const List<String> highRanks = ['8', '9', '10', 'j', 'q', 'k', 'a'];
   static const List<String> lowRanks = ['2', '3', '4', '5', '6', '7', 'a', 'jkr'];
+  static const List<String> singleDigitRanks = ['a', '2', '3', '4', '5', '6', '7', '8', '9'];
 
   /// Every distinct trial a player can complete. Matches [kTrialCompletionIds]:
   /// the base kinds, each modifier-point challenge, and each finish-card
   /// challenge (ace 1 and ace 14 counted separately).
   static List<TrialSpec> get allDistinct => [
         for (final kind in TrialKind.values)
-          if (kind != TrialKind.modifierPoint && kind != TrialKind.finalCard) TrialSpec(kind),
+          if (kind != TrialKind.modifierPoint &&
+              kind != TrialKind.finalCard &&
+              kind != TrialKind.hexed &&
+              kind != TrialKind.charmed)
+            TrialSpec(kind),
         for (final modifier in modifiers) TrialSpec(TrialKind.modifierPoint, modifier: modifier),
         for (final rank in uniqueCardRanks)
           if (rank != 'a') TrialSpec(TrialKind.finalCard, card: rank),
         const TrialSpec(TrialKind.finalCard, card: 'a', aceValue: 1),
         const TrialSpec(TrialKind.finalCard, card: 'a', aceValue: 14),
+        // 1(4) is a single hexed card: either of its values counts.
+        for (final rank in uniqueCardRanks) TrialSpec(TrialKind.hexed, card: rank),
+        // Likewise 1(4) is one charmed card.
+        for (final rank in uniqueCardRanks) TrialSpec(TrialKind.charmed, card: rank),
       ];
 
   /// Picks uniformly among [allDistinct], so "Point with +3" and "Finish with 7"
@@ -77,6 +94,22 @@ class TrialSpec {
     return pool[random.nextInt(pool.length)];
   }
 
+  /// The label split around its card or mod value, so the UI can colour the
+  /// value. Null when the label names neither a card nor a mod.
+  ({String prefix, String value, bool isMod})? get labelParts {
+    switch (kind) {
+      case TrialKind.modifierPoint:
+        return (prefix: 'Point with ', value: modifierLabel(modifier ?? ''), isMod: true);
+      case TrialKind.finalCard:
+        return (prefix: 'Finish with ', value: cardLabel(card ?? '', aceValue), isMod: false);
+      case TrialKind.hexed:
+        return (prefix: 'Hexed ', value: hexedCardLabel(card ?? ''), isMod: false);
+      case TrialKind.charmed:
+        return (prefix: 'Charmed ', value: hexedCardLabel(card ?? ''), isMod: false);
+      default:
+        return null;
+    }
+  }
   String get label {
     switch (kind) {
       case TrialKind.noModifiers:
@@ -117,6 +150,14 @@ class TrialSpec {
         return 'Halves only';
       case TrialKind.matchingOnly:
         return 'Matching only';
+      case TrialKind.singleDigits:
+        return 'Single digits only';
+      case TrialKind.threeCardHand:
+        return '3-card hand';
+      case TrialKind.hexed:
+        return 'Hexed ${hexedCardLabel(card ?? '')}';
+      case TrialKind.charmed:
+        return 'Charmed ${hexedCardLabel(card ?? '')}';
     }
   }
 }
@@ -141,6 +182,9 @@ String modifierLabel(String modifier) {
       return modifier;
   }
 }
+
+/// Label for a hexed card. The ace is one card with two values, so it reads 1(4).
+String hexedCardLabel(String rank) => rank == 'a' ? '1(4)' : cardLabel(rank, null);
 
 String cardLabel(String rank, int? aceValue) {
   switch (rank) {
@@ -221,6 +265,7 @@ int? lockedAceValue(TrialKind kind) {
       return 14;
     case TrialKind.odds:
     case TrialKind.lows:
+    case TrialKind.singleDigits:
       return 1;
     default:
       return null;
@@ -258,6 +303,13 @@ List<String> highsDeck(Random random) => rangeDeck(TrialSpec.highRanks, random);
 
 /// Low cards only: 2–7, the 1 ace, and joker.
 List<String> lowsDeck(Random random) => rangeDeck(TrialSpec.lowRanks, random);
+
+/// Single digits only: 1-9, with the ace always the 1. No faces, no joker.
+List<String> singleDigitsDeck(Random random) => rangeDeck(TrialSpec.singleDigitRanks, random);
+
+/// Cards each side holds at the start of a turn. Three in the 3-card hand
+/// trial, two everywhere else.
+int trialHandSize(TrialKind? kind) => kind == TrialKind.threeCardHand ? 3 : 2;
 
 /// How a play landed relative to the field card.
 enum FieldPlayRelation { doubled, halved, matched }
@@ -332,12 +384,18 @@ bool winningPlayUsesCard(TrialSpec spec, List<String> cards, List<int> aceValues
 /// Every distinct trial, including Finish with 1 and Finish with 14 as two.
 Set<String> get kTrialCompletionIds => {
       for (final kind in TrialKind.values)
-        if (kind != TrialKind.modifierPoint && kind != TrialKind.finalCard) kind.name,
+        if (kind != TrialKind.modifierPoint &&
+            kind != TrialKind.finalCard &&
+            kind != TrialKind.hexed &&
+            kind != TrialKind.charmed)
+          kind.name,
       for (final modifier in TrialSpec.modifiers) 'point:$modifier',
       for (final rank in TrialSpec.uniqueCardRanks)
         if (rank != 'a') 'finish:$rank',
       'finish:a:1',
       'finish:a:14',
+      for (final rank in TrialSpec.uniqueCardRanks) 'hexed:$rank',
+      for (final rank in TrialSpec.uniqueCardRanks) 'charmed:$rank',
     };
 
 /// Stable id for recording that [spec] has been completed. Null when [spec]
@@ -349,6 +407,10 @@ String? trialCompletionId(TrialSpec spec) {
       id = 'point:${spec.modifier}';
     case TrialKind.finalCard:
       id = spec.card == 'a' ? 'finish:a:${spec.aceValue}' : 'finish:${spec.card}';
+    case TrialKind.hexed:
+      id = 'hexed:${spec.card}';
+    case TrialKind.charmed:
+      id = 'charmed:${spec.card}';
     default:
       id = spec.kind.name;
   }
@@ -369,6 +431,50 @@ String? inversionIdForCompletedTrial(TrialSpec spec) {
       return 'mod:$modifier';
     default:
       return null;
+  }
+}
+
+/// The cursed card rank of a Hexed trial, or null for any other trial.
+String? hexedRank(TrialSpec? spec) => spec?.kind == TrialKind.hexed ? spec!.card : null;
+
+/// Whether playing [cards] without a successful double/half costs a point.
+/// The same rule applies to the player and the opponent.
+bool hexedPlayPenalized(TrialSpec? spec, List<String> cards) {
+  final rank = hexedRank(spec);
+  return rank != null && cards.contains(rank);
+}
+
+/// The card currently hexed on screen. Its face is drawn black with cream type
+/// and replaces any equipped card variant, for everyone's copy of that card.
+class HexedCard {
+  static String? rank;
+
+  static bool matches(String value, {bool isJoker = false}) {
+    final r = rank;
+    if (r == null) return false;
+    return InversionEquip.cardMatches('card:$r', value, isJoker: isJoker);
+  }
+}
+
+/// The blessed card rank of a Charmed trial, or null for any other trial.
+String? charmedRank(TrialSpec? spec) => spec?.kind == TrialKind.charmed ? spec!.card : null;
+
+/// Whether a scoring play with [cards] earns a second point. The caller only
+/// asks after a valid double/half has already scored, for either side.
+bool charmedPlayDoubled(TrialSpec? spec, List<String> cards) {
+  final rank = charmedRank(spec);
+  return rank != null && cards.contains(rank);
+}
+
+/// The card currently charmed on screen. Its face is drawn seafoam green with
+/// cream type and replaces any equipped card variant, for everyone's copy.
+class CharmedCard {
+  static String? rank;
+
+  static bool matches(String value, {bool isJoker = false}) {
+    final r = rank;
+    if (r == null) return false;
+    return InversionEquip.cardMatches('card:$r', value, isJoker: isJoker);
   }
 }
 

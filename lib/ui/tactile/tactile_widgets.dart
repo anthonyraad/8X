@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../card_widget.dart';
+import '../menu_sound.dart';
 import '../visual_theme.dart';
 import 'glyph_text.dart';
 import 'tactile_cards.dart';
@@ -107,6 +108,7 @@ class TactileSlabButton extends StatefulWidget {
     this.letterSpacing,
     this.labelGap = 8,
     this.labelTopNudge = 0,
+    this.playSound = true,
   });
 
   final String label;
@@ -132,6 +134,9 @@ class TactileSlabButton extends StatefulWidget {
 
   /// Extra top padding for the label (the mock's .btn has padding-top: 4px).
   final double labelTopNudge;
+
+  /// Plays the menu click when tapped.
+  final bool playSound;
 
   @override
   State<TactileSlabButton> createState() => _TactileSlabButtonState();
@@ -168,6 +173,7 @@ class _TactileSlabButtonState extends State<TactileSlabButton> with SingleTicker
   void _fire() {
     final cb = widget.onPressed;
     if (cb == null) return;
+    if (widget.playSound) MenuSound.play();
     _c.forward(from: 0);
     Future.delayed(const Duration(milliseconds: 140), () {
       if (mounted) cb();
@@ -331,7 +337,7 @@ class TactileIconSlab extends StatelessWidget {
   Widget build(BuildContext context) {
     Widget w = GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: onPressed,
+      onTap: menuTap(onPressed),
       child: SizedBox(
         width: side,
         height: side + depth,
@@ -1891,7 +1897,11 @@ class TactileMenuField<T> extends StatelessWidget {
         borderRadius: BorderRadius.circular(15),
         side: const BorderSide(color: TactilePalette.ink, width: 3.5),
       ),
-      onSelected: onSelected,
+      onOpened: MenuSound.play,
+      onSelected: (v) {
+        MenuSound.play();
+        onSelected(v);
+      },
       itemBuilder: (context) => [
         for (final item in items)
           PopupMenuItem<T>(
@@ -1978,7 +1988,10 @@ class TactileCheckRow extends StatelessWidget {
       label: label,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => onChanged(!value),
+        onTap: () {
+          MenuSound.play();
+          onChanged(!value);
+        },
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: Row(

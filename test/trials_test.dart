@@ -52,7 +52,7 @@ void main() {
       }
       expect(seen, contains(extra));
       expect(seen, containsAll(base));
-      expect(kTrialCompletionIds, hasLength(42));
+      expect(kTrialCompletionIds, hasLength(72));
     });
 
     test('a match can show a recolor only the other player has unlocked', () {
@@ -84,7 +84,7 @@ void main() {
     test('labels stay short and every kind can be rolled', () {
       final seen = <TrialKind>{};
       final random = Random(4);
-      for (var i = 0; i < 400; i++) {
+      for (var i = 0; i < 1500; i++) {
         final spec = TrialSpec.roll(random);
         seen.add(spec.kind);
         expect(spec.label.trim(), isNotEmpty);
@@ -108,7 +108,7 @@ void main() {
         counts[id] = (counts[id] ?? 0) + 1;
       }
       expect(seen, kTrialCompletionIds);
-      // Uniform over 42 ≈ 48 hits in 2000. Specific mods/cards must not be rare.
+      // Uniform over 72 ≈ 28 hits in 2000. Specific mods/cards must not be rare.
       expect(counts['point:+3'], greaterThan(20));
       expect(counts['finish:7'], greaterThan(20));
       expect(counts['noModifiers'], greaterThan(20));
@@ -134,6 +134,23 @@ void main() {
         expect(evens, isNot(contains('jkr')));
         expect(odds, isNot(contains('jkr')));
       }
+    });
+
+    test('single digits deck is 1-9 with the ace locked as 1, and 3-card hand holds three', () {
+      for (final seed in [1, 7, 19]) {
+        final deck = singleDigitsDeck(Random(seed));
+        expect(deck, hasLength(34));
+        expect(deck.toSet(), TrialSpec.singleDigitRanks.toSet());
+        expect(deck, isNot(contains('jkr')));
+        expect(deck, isNot(contains('10')));
+        expect(deck, isNot(contains('k')));
+      }
+      expect(lockedAceValue(TrialKind.singleDigits), 1);
+      expect(trialHandSize(TrialKind.threeCardHand), 3);
+      expect(trialHandSize(TrialKind.evens), 2);
+      expect(trialHandSize(null), 2);
+      expect(const TrialSpec(TrialKind.singleDigits).label, 'Single digits only');
+      expect(const TrialSpec(TrialKind.threeCardHand).label, '3-card hand');
     });
 
     test('highs and lows decks keep their ranks and lock the ace', () {
@@ -317,7 +334,8 @@ void main() {
       expect(find.byKey(const ValueKey('tactile-home-difficulty')), findsNothing);
       expect(find.byKey(const ValueKey('tactile-home-play')), findsNothing);
       final chip = find.byKey(const ValueKey('tactile-trial-chip'));
-      final label = tester.widget<Text>(find.descendant(of: chip, matching: find.byType(Text))).data;
+      final chipText = tester.widget<Text>(find.descendant(of: chip, matching: find.byType(Text)));
+      final label = chipText.data ?? chipText.textSpan?.toPlainText();
       expect(label, isNotNull);
       expect(find.text(label!), findsWidgets);
       expect(game(tester).gameMode, 'trials');
@@ -772,6 +790,28 @@ void main() {
       }
       expect(colors.where((c) => c == TactilePalette.cream).length, 2);
       expect(colors.where((c) => c != TactilePalette.cream).length, 1);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('rounds 2, 4, 6 and 8 face the cardback that round unlocks', (tester) async {
+      await pumpHome(tester);
+      final st = game(tester);
+      const expected = {1: 'emerald', 3: 'sapphire', 5: 'ruby', 7: 'ametrine'};
+      for (final streak in [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
+        st.loadTrial(const TrialSpec(TrialKind.noModifiers), streak: streak);
+        await settleDeal(tester);
+        final asset = st.aiOpponentCardbackAsset as String;
+        final name = expected[streak];
+        if (name != null) {
+          expect(asset, contains('cardback-$name'), reason: 'streak $streak is round ${streak + 1}');
+        } else {
+          expect(asset, isNot(contains('emerald')));
+          expect(asset, isNot(contains('sapphire')));
+          expect(asset, isNot(contains('ruby')));
+          expect(asset, isNot(contains('ametrine')));
+        }
+        st.turnTimer?.cancel();
+      }
       await tearDownApp(tester);
     });
 

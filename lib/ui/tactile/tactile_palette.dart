@@ -31,6 +31,12 @@ class TactilePalette {
   static const Color coralInk = Color(0xFFD12A3D);
   static const Color orangeInk = Color(0xFFC25A00);
 
+  /// Face of a hexed card in a Hexed trial (cream type on this).
+  static const Color hexedBlack = Color(0xFF0B0B10);
+
+  /// Face of a charmed card in a Charmed trial (cream type on this).
+  static const Color charmedSeafoam = Color(0xFF3FB68B);
+
   /// Corner brackets on card backs stay black, as on the real card backs.
   static const Color bracket = Color(0xFF15111C);
 

@@ -72,11 +72,21 @@ class TactileCardFace extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final label = tactileCardLabel(value, isJoker);
-    final showInverted = inverted ||
-        (wearEquip && InversionEquip.matchesCard(value, isJoker: isJoker)) ||
-        InversionEquip.cardMatches(equippedId, value, isJoker: isJoker);
-    final numberColor = showInverted ? TactilePalette.cream : label.color;
-    final fill = showInverted ? label.color : TactilePalette.cream;
+    // A hexed card (Hexed trial) wins over any equipped card variant.
+    final hexed = !inverted && HexedCard.matches(value, isJoker: isJoker);
+    final charmed = !inverted && !hexed && CharmedCard.matches(value, isJoker: isJoker);
+    final showInverted = !hexed &&
+        !charmed &&
+        (inverted ||
+            (wearEquip && InversionEquip.matchesCard(value, isJoker: isJoker)) ||
+            InversionEquip.cardMatches(equippedId, value, isJoker: isJoker));
+    final numberColor =
+        (showInverted || hexed || charmed) ? TactilePalette.cream : label.color;
+    final fill = hexed
+        ? TactilePalette.hexedBlack
+        : charmed
+            ? TactilePalette.charmedSeafoam
+            : (showInverted ? label.color : TactilePalette.cream);
     return Center(
       child: AspectRatio(
         aspectRatio: kTactileCardAspect,
@@ -92,7 +102,7 @@ class TactileCardFace extends StatelessWidget {
             Shadow(color: TactilePalette.ink, offset: Offset(-1 * s, 3.5 * s)),
           ];
           return CustomPaint(
-            painter: _CardFacePainter(scale: s, depth: depth, fill: fill),
+            painter: _CardFacePainter(scale: s, depth: depth, fill: fill, hexed: hexed, charmed: charmed),
             child: SizedBox(
               width: w,
               height: c.maxHeight,
@@ -219,10 +229,12 @@ class _Index extends StatelessWidget {
 }
 
 class _CardFacePainter extends CustomPainter {
-  _CardFacePainter({required this.scale, required this.depth, required this.fill});
+  _CardFacePainter({required this.scale, required this.depth, required this.fill, this.hexed = false, this.charmed = false});
   final double scale;
   final double depth;
   final Color fill;
+  final bool hexed;
+  final bool charmed;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -235,8 +247,13 @@ class _CardFacePainter extends CustomPainter {
       radius: radius,
       outline: (3.2 * s).clamp(1.5, 4.0),
       depth: depth,
-      highlight: const Color(0xCCFFFFFF),
-      shade: const Color(0x38B2803C),
+      // A black hexed face gets only a faint sheen so it stays black.
+      highlight: hexed
+          ? const Color(0x1FFFFFFF)
+          : charmed
+              ? const Color(0x59FFFFFF)
+              : const Color(0xCCFFFFFF),
+      shade: (hexed || charmed) ? const Color(0x00000000) : const Color(0x38B2803C),
     );
     // Inner keyline.
     final inner = RRect.fromLTRBR(6 * s, 6 * s, size.width - 6 * s, size.height - depth - 6 * s,
@@ -246,12 +263,18 @@ class _CardFacePainter extends CustomPainter {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.6 * s
-        ..color = TactilePalette.ink.withValues(alpha: 0.12),
+        ..color = hexed
+            ? TactilePalette.cream.withValues(alpha: 0.18)
+            : charmed
+                ? TactilePalette.cream.withValues(alpha: 0.35)
+                : TactilePalette.ink.withValues(alpha: 0.12),
     );
   }
 
   @override
-  bool shouldRepaint(_CardFacePainter old) => old.scale != scale || old.depth != depth || old.fill != fill;
+  bool shouldRepaint(_CardFacePainter old) =>
+      old.scale != scale || old.depth != depth || old.fill != fill ||
+      old.hexed != hexed || old.charmed != charmed;
 }
 
 /// A locked slot in the Unlocks gallery: the plain cream slab and a lock.
@@ -316,6 +339,15 @@ const List<CardbackOption> kCardbackOptions = [
   CardbackOption(name: 'Ruby', asset: 'assets/images/cardback-ruby.png', back: TactileBack.ruby, trialStreak: 6),
   CardbackOption(name: 'Ametrine', asset: 'assets/images/cardback-ametrine.png', back: TactileBack.ametrine, trialStreak: 8),
 ];
+
+/// Asset of the cardback unlocked by reaching Trials round [round] (a streak of
+/// that many wins), or null when no cardback is tied to that round.
+String? trialRoundCardbackAsset(int round) {
+  for (final option in kCardbackOptions) {
+    if (option.trialStreak == round) return option.asset;
+  }
+  return null;
+}
 
 CardbackOption cardbackForName(String? name) {
   for (final option in kCardbackOptions) {

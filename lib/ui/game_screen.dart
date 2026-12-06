@@ -11,6 +11,7 @@ import 'tactile/tactile_palette.dart';
 import 'tactile/tactile_sky.dart';
 import 'tactile/tactile_widgets.dart';
 import 'trials.dart';
+import 'menu_sound.dart';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -145,7 +146,13 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
 
   bool isPlayerTurn = true;
   bool gameOver = false;
-  bool showInitialOverlay = true;
+  bool _showInitialOverlay = true;
+  bool get showInitialOverlay => _showInitialOverlay;
+  set showInitialOverlay(bool value) {
+    _showInitialOverlay = value;
+    // Going back to the menu must never leave the deal sound playing.
+    if (value) _stopDealSound();
+  }
   int _gameSessionId = 0; // Increments when a new game starts, used for prize card animations
   bool _showPrizeWinShine = false; // Triggers shine animation when player wins prize
   bool _showOpponentWinShine = false; // Triggers dark shine when opponent wins prize
@@ -377,13 +384,30 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
     await _preloadTapSound();
   }
 
+  /// Point-win, game-win/loss and opponent-point sounds play a touch quieter.
+  static const double _resultSoundGain = 0.5;
+  final Map<AudioPlayer, double> _playerGains = {};
+
+  /// Plays [asset] on [player] at [gain] (still muted when volume is off).
+  /// Players are shared between sounds, so the gain is set on every play.
+  Future<void> _playScaled(AudioPlayer player, String asset, double gain) async {
+    final target = volumeEnabled ? gain : 0.0;
+    if (_playerGains[player] != target) {
+      _playerGains[player] = target;
+      await player.setVolume(target);
+    }
+    await player.play(AssetSource(asset));
+  }
+
   void _applyVolumeSetting() {
     try {
       final vol = volumeEnabled ? 1.0 : 0.0;
-      _audioPlayer.setVolume(vol);
+      _playerGains.clear(); // the baseline below resets every player      _audioPlayer.setVolume(vol);
       _tapAudioPlayer.setVolume(vol);
       _gameOverAudioPlayer.setVolume(vol);
       _oppWinAudioPlayer.setVolume(vol);
+      _dealPlayer?.setVolume(volumeEnabled ? _dealGain : 0.0);
+      MenuSound.setEnabled(volumeEnabled);
     } catch (e) {}
   }
 
@@ -3105,6 +3129,7 @@ void _checkAndUpdateHighScore() {
       _tapAudioPlayer.stop();
       _gameOverAudioPlayer.stop();
       _oppWinAudioPlayer.stop();
+      _stopDealSound();
     } catch (e) {}
 
     // Close ace dialog if open
@@ -3268,6 +3293,7 @@ void _checkAndUpdateHighScore() {
       _tapAudioPlayer.stop();
       _gameOverAudioPlayer.stop();
       _oppWinAudioPlayer.stop();
+      _stopDealSound();
     } catch (e) {}
 
     // Close ace dialog if open
@@ -3552,6 +3578,25 @@ void _checkAndUpdateHighScore() {
       playerPrizeCards = playerDeck.sublist(0, 3);
       playerHand = playerDeck.sublist(3, 5);
       playerDrawPile = playerDeck.sublist(5);
+    } else if (spec.kind == TrialKind.singleDigits) {
+      playerDeck = singleDigitsDeck(Random());
+      playerPrizeCards = playerDeck.sublist(0, 3);
+      playerHand = playerDeck.sublist(3, 5);
+      playerDrawPile = playerDeck.sublist(5);
+    }
+    // 3-card hand: deal each side one more card off the top of its draw pile.
+    final handSize = trialHandSize(spec.kind);
+    if (handSize > 2) {
+      playerMaxHandSize = handSize;
+      while (playerHand.length < handSize && playerDrawPile.isNotEmpty) {
+        playerHand.add(playerDrawPile.removeAt(0));
+      }
+      while (opponentHand.length < handSize && opponentDrawPile.isNotEmpty) {
+        opponentHand.add(opponentDrawPile.removeAt(0));
+        if (_againstAi && opponentActualDrawPile.isNotEmpty) {
+          opponentActualHand.add(opponentActualDrawPile.removeAt(0));
+        }
+      }
     }
     if (usesSharedTrialClock(spec.kind)) {
       timerSeconds = trialClockSeconds(spec.kind);
@@ -3678,10 +3723,72 @@ void _checkAndUpdateHighScore() {
     if (playerHand.length > playerMaxHandSize) playerMaxHandSize = playerHand.length;
   }
 
+  /// Hexed trial: playing the cursed card without a successful double/half
+  /// hands the OTHER side a point (one of their prize cards is removed), for
+  /// the player and the opponent alike. If that was their last prize card,
+  /// checkForWin() ends the game on the spot. The very first play has no
+  /// target to hit, so it never reaches here.
+  void _applyHexedPenalty(List<String> cards, {required bool forPlayer}) {
+    if (gameMode != 'trials' || !hexedPlayPenalized(_trial, cards)) return;
+    final victimGains = forPlayer ? opponentPrizeCards : playerPrizeCards;
+    if (victimGains.isEmpty) return;
+    victimGains.removeLast();
+    HapticFeedback.heavyImpact();
+    activityLog.add('Hexed!');
+    activityLogColor = forPlayer ? Colors.redAccent : Colors.greenAccent;
+    // Same cue as a normal point, but not on the final prize card (the win/loss
+    // sound covers that).
+    if (forPlayer) {
+      if (opponentPrizeCards.isNotEmpty) playOpponentPrizeCardSound();
+    } else {
+      if (playerPrizeCards.isNotEmpty) playPrizeCardSound();
+    }
+    setState(() {
+      if (forPlayer) {
+        _showOpponentWinShine = true;
+      } else {
+        _showPrizeWinShine = true;
+      }
+    });
+    Future.delayed(const Duration(milliseconds: 800), () {
+      if (!mounted) return;
+      setState(() {
+        _showOpponentWinShine = false;
+        _showPrizeWinShine = false;
+      });
+    });
+  }
+  /// Charmed trial: a scoring play with the blessed card is worth 2 points, so a
+  /// second prize card goes. Same for the player and the opponent. Call it right
+  /// after the normal prize card is removed.
+  void _applyCharmBonus(List<String> cards, {required bool forPlayer}) {
+    if (gameMode != 'trials' || !charmedPlayDoubled(_trial, cards)) return;
+    final prizes = forPlayer ? playerPrizeCards : opponentPrizeCards;
+    if (prizes.isEmpty) return;
+    prizes.removeLast();
+    activityLog.add('Charmed!');
+    activityLogColor = forPlayer ? Colors.greenAccent : Colors.redAccent;
+  }
+
   bool _trialObjectiveMet() {
     final spec = _trial;
     if (spec == null) return true;
     return trialObjectiveMet(spec, scoredWithMod: _trialScoredWithMod, finalPlayOk: _trialFinalPlayOk);
+  }
+
+  /// The trial label with any card value deep purple and any mod value deep
+  /// orange; the rest inherits the surrounding text style.
+  TextSpan _trialLabelSpan() {
+    final spec = _trial;
+    final parts = spec?.labelParts;
+    if (spec == null || parts == null) return TextSpan(text: spec?.label ?? '');
+    return TextSpan(children: [
+      TextSpan(text: parts.prefix),
+      TextSpan(
+        text: parts.value,
+        style: TextStyle(color: parts.isMod ? Colors.deepOrange : Colors.deepPurple),
+      ),
+    ]);
   }
 
   Widget _buildTrialsBriefing(bool isMobile) {
@@ -3689,8 +3796,8 @@ void _checkAndUpdateHighScore() {
     final body = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          label,
+        Text.rich(
+          _trialLabelSpan(),
           textAlign: TextAlign.center,
           style: TextStyle(
             fontFamily: GameVisuals.fontFamily,
@@ -3792,7 +3899,10 @@ void _checkAndUpdateHighScore() {
     return Expanded(
       child: GestureDetector(
         key: ValueKey('unlock-tab-$id'),
-        onTap: () => setState(() => unlocksTab = id),
+        onTap: () {
+          MenuSound.play();
+          setState(() => unlocksTab = id);
+        },
         child: Container(
           alignment: Alignment.center,
           padding: const EdgeInsets.symmetric(vertical: 8),
@@ -3849,6 +3959,7 @@ void _checkAndUpdateHighScore() {
             GestureDetector(
               key: ValueKey('unlock-playmat-${i + 1}'),
               onTap: () {
+                MenuSound.play();
                 final asset = GameVisuals.playmatRecolors[i];
                 if (!unlockedPlaymats.contains(asset)) {
                   _showPlaymatLocked(i);
@@ -3871,7 +3982,7 @@ void _checkAndUpdateHighScore() {
                                 Icons.check_circle,
                                 key: ValueKey('unlock-playmat-on-${i + 1}'),
                                 color: TactilePalette.ink,
-                                size: 18,
+                                size: 21.6,
                               ),
                             ),
                           ),
@@ -3958,6 +4069,7 @@ void _checkAndUpdateHighScore() {
     return GestureDetector(
       key: tileKey,
       onTap: () {
+        MenuSound.play();
         if (!unlocked) {
           final messenger = ScaffoldMessenger.of(context);
           messenger.hideCurrentSnackBar();
@@ -3970,10 +4082,16 @@ void _checkAndUpdateHighScore() {
         children: [
           child,
           if (equipped)
-            const Positioned(
+            Positioned(
               top: 0,
               right: 0,
-              child: Icon(Icons.check_circle, key: ValueKey('unlock-equipped'), color: TactilePalette.ink, size: 16),
+              // Mods are drawn black, so their check is white to stay visible.
+              child: Icon(
+                Icons.check_circle,
+                key: const ValueKey('unlock-equipped'),
+                color: id.startsWith('mod:') ? Colors.white : TactilePalette.ink,
+                size: 19.2,
+              ),
             ),
         ],
       ),
@@ -3991,8 +4109,8 @@ void _checkAndUpdateHighScore() {
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 148),
-        child: Text(
-          label,
+        child: Text.rich(
+          _trialLabelSpan(),
           textAlign: TextAlign.center,
           style: const TextStyle(
             fontFamily: GameVisuals.fontFamily,
@@ -4273,8 +4391,11 @@ void _checkAndUpdateHighScore() {
     _gameOverAudioPlayer.dispose();
     _tapAudioPlayer.dispose();
     _oppWinAudioPlayer.dispose();
+    _stopDealSound();
     if (InversionEquip.card == equippedCard) InversionEquip.card = null;
     if (InversionEquip.mod == equippedMod) InversionEquip.mod = null;
+    HexedCard.rank = null;
+    CharmedCard.rank = null;
     super.dispose();
   }
 
@@ -4397,6 +4518,7 @@ void _checkAndUpdateHighScore() {
   Widget _buildHowToPlayLink() {
     return GestureDetector(
   onTap: () {
+    MenuSound.play();
     setState(() {
       showRules = !showRules;
     });
@@ -4566,7 +4688,7 @@ Widget buildHighScore({required bool isMobile}) {
         playerDrawPile.shuffle(Random());
 
         // Draw 2 new cards
-        safeDrawCards(playerHand, playerDrawPile, 2);
+        safeDrawCards(playerHand, playerDrawPile, _baseHandSize);
 
         // Clear any current selections
         clearSelections();
@@ -4673,7 +4795,7 @@ Widget buildHighScore({required bool isMobile}) {
         if (playerDrawPile.isNotEmpty) {
           playerHand.add(playerDrawPile.removeAt(0));
           // Temporarily increase max hand size to accommodate the extra card
-          playerMaxHandSize = 3;
+          playerMaxHandSize = _baseHandSize + 1;
         }
 
         // Add to activity log
@@ -5270,7 +5392,7 @@ void _handleSwipeUpModifier(String modifierType) async {
     // Play game over sound
     try {
       _gameOverAudioPlayer.stop();
-      _gameOverAudioPlayer.play(AssetSource('sounds/gameloss.mp3'));
+      _playScaled(_gameOverAudioPlayer, 'sounds/gameloss.mp3', _resultSoundGain);
     } catch (e) {}
   }
 
@@ -5737,6 +5859,80 @@ void _handleSwipeUpModifier(String modifierType) async {
 
   double get _tactileDeckWidth => 44;
 
+  String _dealSoundId = '';
+
+  /// Plays the deal sound once per deal, the first time the deck is on screen.
+  /// Always returns true so it can sit inside the deck's build condition.
+  bool _startDealSound() {
+    if (_dealSoundId != _tactileDealId) {
+      final dealId = _tactileDealId;
+      _dealSoundId = dealId;
+      _stopDealSound();
+      final token = _dealSoundToken;
+      // Arcade has its own deal sound and starts it immediately.
+      final isArcade = gameMode == 'arcade';
+      final soundAsset = switch (gameMode) {
+        'arcade' => 'sounds/carddeal2.mp3',
+        'trials' => 'sounds/carddeal3.mp3',
+        _ => 'sounds/carddeal.mp3',
+      };
+      // Only the regular-game deal sound is toned down; arcade and trials stay full.
+      final dealGain = (gameMode == 'arcade' || gameMode == 'trials') ? 1.0 : 0.7;
+      // Valid only while this exact deal is still the one on screen.
+      bool stale() =>
+          token != _dealSoundToken ||
+          !mounted ||
+          showInitialOverlay ||
+          isTutorialActive ||
+          _tactileDealId != dealId;
+      Future.microtask(() async {
+        AudioPlayer? player;
+        try {
+          if (!isArcade) await Future.delayed(const Duration(milliseconds: 70));
+          if (stale()) return;
+          // A fresh player per deal: stopping it disposes it, so nothing can
+          // be left over to start again later (e.g. on the menu).
+          final p = AudioPlayer();
+          player = p;
+          _dealPlayer = p;
+          await p.setReleaseMode(ReleaseMode.release);
+          _dealGain = dealGain;
+          await p.setVolume(volumeEnabled ? dealGain : 0.0);
+          if (stale()) {
+            _disposeDealPlayer(p);
+            return;
+          }
+          p.onPlayerComplete.first.then((_) => _disposeDealPlayer(p));
+          await p.play(AssetSource(soundAsset));
+          // Left the game while the sound was starting up.
+          if (stale()) _disposeDealPlayer(p);
+        } catch (e) {
+          if (player != null) _disposeDealPlayer(player);
+        }
+      });
+    }
+    return true;
+  }
+
+  int _dealSoundToken = 0;
+  double _dealGain = 1.0; // gain of the deal sound currently playing
+  AudioPlayer? _dealPlayer;
+
+  void _disposeDealPlayer(AudioPlayer player) {
+    if (identical(_dealPlayer, player)) _dealPlayer = null;
+    try {
+      player.stop();
+      player.dispose();
+    } catch (e) {}
+  }
+
+  /// Cuts the deal sound and cancels one that is still starting.
+  void _stopDealSound() {
+    _dealSoundToken++;
+    final player = _dealPlayer;
+    if (player != null) _disposeDealPlayer(player);
+  }
+
   void _setupGame({bool rotateBackground = true}) {
     _tactileSetupCount++;
     _invalidateOpponentTurns();
@@ -5771,7 +5967,12 @@ void _handleSwipeUpModifier(String modifierType) async {
       // the player has achieved 2 consecutive wins. After 2 consecutive
       // wins, the next (third) match will show the overridden cardback
       // based on projected streak thresholds.
-      if (_againstAi && aiDifficulty == 3) {
+      // Trials: rounds 2, 4, 6 and 8 always face the cardback that winning that
+      // round unlocks (Emerald, Sapphire, Ruby, Ametrine).
+      final trialRoundBack = gameMode == 'trials' ? trialRoundCardbackAsset(trialsStreak + 1) : null;
+      if (trialRoundBack != null) {
+        aiOpponentCardbackAsset = trialRoundBack;
+      } else if (_againstAi && aiDifficulty == 3) {
         if (winStreak < 2) {
           // Keep AI visually matching the player for early/familiar matches
           aiOpponentCardbackAsset = CardWidget.defaultCardBackAsset;
@@ -6253,10 +6454,33 @@ void _handleSwipeUpModifier(String modifierType) async {
   }
 }
 
+  static const List<String> _cardPlaySounds = [
+    'sounds/cardplay1.mp3',
+    'sounds/cardplay2.mp3',
+    'sounds/cardplay3.mp3',
+    'sounds/cardplay4.mp3',
+  ];
+  final List<String> _cardPlaySoundQueue = [];
+  String? _lastCardPlaySound;
+
+  /// Shuffled round-robin: every sound plays once per cycle in random order,
+  /// and the same sound is never played twice in a row across cycles.
+  String _nextCardPlaySound() {
+    if (_cardPlaySoundQueue.isEmpty) {
+      _cardPlaySoundQueue.addAll(_cardPlaySounds);
+      _cardPlaySoundQueue.shuffle(Random());
+      if (_cardPlaySoundQueue.first == _lastCardPlaySound) {
+        final swap = _cardPlaySoundQueue.removeAt(0);
+        _cardPlaySoundQueue.add(swap);
+      }
+    }
+    return _lastCardPlaySound = _cardPlaySoundQueue.removeAt(0);
+  }
+
   Future<void> playCardSound() async {
     try {
       await _audioPlayer.stop();
-      await _audioPlayer.play(AssetSource('sounds/cardplay.mp3'));
+      await _playScaled(_audioPlayer, _nextCardPlaySound(), 1.0);
     } catch (e) {
     }
   }
@@ -6266,7 +6490,7 @@ void _handleSwipeUpModifier(String modifierType) async {
       await _audioPlayer.stop();
       // Play winplay2.mp3 on second valid play, otherwise play winplay.mp3
       String soundFile = playerValidPlaysCount == 2 ? 'sounds/winplay2.mp3' : 'sounds/winplay.mp3';
-      await _audioPlayer.play(AssetSource(soundFile));
+      await _playScaled(_audioPlayer, soundFile, _resultSoundGain);
     } catch (e) {
     }
   }
@@ -6274,7 +6498,7 @@ void _handleSwipeUpModifier(String modifierType) async {
 Future<void> playOpponentPrizeCardSound() async {
   try {
     await _oppWinAudioPlayer.stop();
-    await _oppWinAudioPlayer.play(AssetSource('sounds/oppwinplay.mp3'));
+    await _playScaled(_oppWinAudioPlayer, 'sounds/oppwinplay.mp3', _resultSoundGain);
   } catch (e) {
   }
 }
@@ -6305,7 +6529,7 @@ Future<void> playOpponentPrizeCardSound() async {
         print('    Selected: gamewin.mp3 (third+ consecutive valid plays)');
       }
       print('    Now playing: $soundFile');
-      await _audioPlayer.play(AssetSource(soundFile));
+      await _playScaled(_audioPlayer, soundFile, _resultSoundGain);
       print('    Sound play initiated\n');
     } catch (e) {
       print('ERROR in playArcadeStreakSound: $e');
@@ -6314,7 +6538,7 @@ Future<void> playOpponentPrizeCardSound() async {
 
   Future<void> playGameWinSound() async {
     try {
-      await _gameOverAudioPlayer.play(AssetSource('sounds/gamewin.mp3'));
+      await _playScaled(_gameOverAudioPlayer, 'sounds/gamewin.mp3', _resultSoundGain);
     } catch (e) {
     }
   }
@@ -6323,20 +6547,20 @@ Future<void> playOpponentPrizeCardSound() async {
   Future<void> _playTutorialPrizeSound(int prizeCountBeforeRemoval) async {
     try {
       if (prizeCountBeforeRemoval == 1) {
-        await _gameOverAudioPlayer.play(AssetSource('sounds/gamewin.mp3'));
+        await _playScaled(_gameOverAudioPlayer, 'sounds/gamewin.mp3', _resultSoundGain);
       } else {
         await _audioPlayer.stop();
         String path = prizeCountBeforeRemoval == 2
             ? 'sounds/winplay2.mp3'
             : 'sounds/winplay.mp3';
-        await _audioPlayer.play(AssetSource(path));
+        await _playScaled(_audioPlayer, path, _resultSoundGain);
       }
     } catch (e) {}
   }
 
   Future<void> playGameLossSound() async {
     try {
-      await _gameOverAudioPlayer.play(AssetSource('sounds/gameloss.mp3'));
+      await _playScaled(_gameOverAudioPlayer, 'sounds/gameloss.mp3', _resultSoundGain);
     } catch (e) {
     }
   }
@@ -6348,7 +6572,7 @@ Future<void> playOpponentPrizeCardSound() async {
   Future<void> playModifierSound() async {
     try {
       await _audioPlayer.stop();
-      await _audioPlayer.play(AssetSource('sounds/modplay.mp3'));
+      await _playScaled(_audioPlayer, 'sounds/modplay.mp3', 1.0);
     } catch (e) {
     }
   }
@@ -6744,6 +6968,9 @@ Future<void> playOpponentPrizeCardSound() async {
   int? get _trialLockedAce =>
       gameMode == 'trials' && _trial != null ? lockedAceValue(_trial!.kind) : null;
 
+  /// Cards a side refills to each turn: 3 in the 3-card hand trial, else 2.
+  int get _baseHandSize => gameMode == 'trials' ? trialHandSize(_trial?.kind) : 2;
+
   String _handCardFace(String card, int index) {
     if (card != 'a') return card;
     final locked = _trialLockedAce;
@@ -6829,6 +7056,7 @@ Future<void> playOpponentPrizeCardSound() async {
                   minimumSize: const Size(80, 56), // Added minimum size
                 ),
                 onPressed: () {
+                  MenuSound.play();
                   setState(() {
                     _aceDialogOpen = false;
                   });
@@ -6858,6 +7086,7 @@ Future<void> playOpponentPrizeCardSound() async {
                   minimumSize: const Size(80, 56), // Added minimum size
                 ),
                 onPressed: () {
+                  MenuSound.play();
                   setState(() {
                     _aceDialogOpen = false;
                   });
@@ -7001,7 +7230,7 @@ Future<void> playOpponentPrizeCardSound() async {
     // Handle draw1 modifier
     if (activePlayerModifier == 'draw1') {
       setState(() {
-        playerMaxHandSize = 3; // Temporarily increase hand size
+        playerMaxHandSize = _baseHandSize + 1; // Temporarily increase hand size
         safeDrawCards(playerHand, playerDrawPile, 1);
         _markModifierUsed('draw1');
         activePlayerModifier = null;
@@ -7057,8 +7286,8 @@ Future<void> playOpponentPrizeCardSound() async {
     }
 
     // Handle hand size reset logic for 3-card hands
-    if (playerMaxHandSize == 3 && selectedIndices.length == 1) {
-      playerMaxHandSize = 2;
+    if (playerMaxHandSize == _baseHandSize + 1 && selectedIndices.length == 1) {
+      playerMaxHandSize = _baseHandSize;
     }
 
     List<String> savedSelectedOps = List.from(selectedOps);
@@ -7201,7 +7430,7 @@ Future<void> playOpponentPrizeCardSound() async {
 // Handle scoring and special cases
     if (isFirstPlay) {
       activityLogColor = Colors.white;
-      safeDrawCards(playerHand, playerDrawPile, 2);
+      safeDrawCards(playerHand, playerDrawPile, _baseHandSize);
       // In arcade mode, reset shuffle availability for new turn
       if (gameMode == 'arcade') {
         hasShuffledThisTurn = false;
@@ -7253,6 +7482,7 @@ Future<void> playOpponentPrizeCardSound() async {
     HapticFeedback.mediumImpact();
     playerPrizeCards.removeLast();
     _noteTrialPoint(prizesBefore, appliedModifier, playedCards, aceOverrides);
+    _applyCharmBonus(playedCards, forPlayer: true);
     // Only play sound if not the final prize card
     if (playerPrizeCards.isNotEmpty) {
       playerValidPlaysCount++; // Increment counter on valid play
@@ -7273,13 +7503,15 @@ Future<void> playOpponentPrizeCardSound() async {
       activityLog.add('No point');
     }
     }
-      safeDrawCards(playerHand, playerDrawPile, 2);
-      playerMaxHandSize = 2;
+      safeDrawCards(playerHand, playerDrawPile, _baseHandSize);
+      playerMaxHandSize = _baseHandSize;
     } else {
       activityLogColor = Colors.white;
-      safeDrawCards(playerHand, playerDrawPile, 2);
-      playerMaxHandSize = 2;
+      safeDrawCards(playerHand, playerDrawPile, _baseHandSize);
+      playerMaxHandSize = _baseHandSize;
       
+      _applyHexedPenalty(playedCards, forPlayer: true);
+
       // Arcade mode: reset player streak on invalid play
       if (gameMode == 'arcade') {
         print('      [ARCADE] Invalid play detected - resetting consecutivePlayerWins from $consecutivePlayerWins to 0');
@@ -7289,7 +7521,7 @@ Future<void> playOpponentPrizeCardSound() async {
       }
     }
 
-    safeDrawCards(playerHand, playerDrawPile, 2);
+    safeDrawCards(playerHand, playerDrawPile, _baseHandSize);
     if (_trialEquipPending) {
       _trialEquipPending = false;
       _equipTrialCard();
@@ -7446,7 +7678,7 @@ Future<void> playOpponentPrizeCardSound() async {
 
         // Draw1 logic - use when AI has a poor hand
         if (availableModifiers.contains('draw1') &&
-            opponentActualHand.length < 3) {
+            opponentActualHand.length < _baseHandSize + 1) {
           // Count high-value cards (harder to play strategically)
           int highCards = 0;
           for (String card in opponentActualHand) {
@@ -7753,12 +7985,17 @@ Future<void> playOpponentPrizeCardSound() async {
         // Sometimes play suboptimally on purpose
         chosenPlay = validPlays[Random().nextInt(validPlays.length)];
       } else {
-        // FALLBACK: Play first card (this should rarely happen)
+        // FALLBACK: Play first card (this should rarely happen). In a Hexed trial,
+        // prefer a card that is not cursed so the AI does not hand itself a penalty.
+        final hexedCursed = gameMode == 'trials' ? hexedRank(_trial) : null;
+        final fallbackIdx = hexedCursed == null
+            ? 0
+            : opponentActualHand.indexWhere((c) => c != hexedCursed).clamp(0, opponentActualHand.length - 1);
         chosenPlay = {
-          'indices': [0],
-          'cards': [opponentActualHand[0]],
+          'indices': [fallbackIdx],
+          'cards': [opponentActualHand[fallbackIdx]],
           'ops': [],
-          'aceOverrides': opponentActualHand[0] == 'a' ? [14] : [],
+          'aceOverrides': opponentActualHand[fallbackIdx] == 'a' ? [14] : [],
           'isValid': false, // Mark as fallback
           'score': 0.0,
           'modifier': null,
@@ -7909,6 +8146,7 @@ Future<void> playOpponentPrizeCardSound() async {
           });
         } else if (opponentPrizeCards.isNotEmpty) {
           opponentPrizeCards.removeLast();
+          _applyCharmBonus(cardsToPlay, forPlayer: false);
           // Only play sound if opponent still has prize cards left (not the final one)
           if (opponentPrizeCards.isNotEmpty) {
             playOpponentPrizeCardSound();
@@ -7926,6 +8164,7 @@ Future<void> playOpponentPrizeCardSound() async {
       } else {
         // Invalid play - no prize
         activityLogColor = Colors.white;
+        _applyHexedPenalty(cardsToPlay, forPlayer: false);
         // Reset player streak on opponent invalid play (they didn't win)
         if (gameMode == 'arcade') {
           consecutiveOpponentWins = 0;
@@ -7933,7 +8172,7 @@ Future<void> playOpponentPrizeCardSound() async {
       }
 
       // Replenish AI hand
-      while (opponentActualHand.length < 2) {
+      while (opponentActualHand.length < _baseHandSize) {
         if (opponentActualDrawPile.isNotEmpty) {
           opponentActualHand.add(opponentActualDrawPile.removeAt(0));
         } else if (gameMode == 'arcade') {
@@ -7944,7 +8183,7 @@ Future<void> playOpponentPrizeCardSound() async {
           break;
         }
       }
-      while (opponentHand.length < 2) {
+      while (opponentHand.length < _baseHandSize) {
         opponentHand.add('cardback');
       }
 
@@ -8266,6 +8505,7 @@ void _instantPlayCard(int index) async {
                       isSmallPhone: isSmallPhone,
                       isSelected: activePlayerModifier == playerAvailableModifiers[i],
                       cardBackAsset: playerCardbackAssets[playerId] ?? CardWidget.defaultCardBackAsset,
+                      flipIndex: i,
                     ),
                   ),
                 )
@@ -8278,6 +8518,7 @@ void _instantPlayCard(int index) async {
                   isSmallPhone: isSmallPhone,
                   isSelected: activePlayerModifier == playerAvailableModifiers[i],
                   cardBackAsset: playerCardbackAssets[playerId] ?? CardWidget.defaultCardBackAsset,
+                  flipIndex: i,
                 ),
         ),
       ],
@@ -9012,7 +9253,7 @@ void _instantPlayCard(int index) async {
 
   Widget _tactileLinkButton(String label, VoidCallback onPressed) {
     return TextButton(
-      onPressed: onPressed,
+      onPressed: menuTap(onPressed),
       child: Text(
         label,
         style: const TextStyle(
@@ -9280,7 +9521,7 @@ void _instantPlayCard(int index) async {
         ),
         const SizedBox(height: 24),
         TextButton.icon(
-          onPressed: _cancelQuickMatch,
+          onPressed: menuTap(_cancelQuickMatch),
           icon: const Icon(Icons.close, size: 18),
           label: const Text('Cancel', style: TextStyle(fontFamily: GameVisuals.fontFamily)),
           style: TextButton.styleFrom(
@@ -9320,7 +9561,7 @@ void _instantPlayCard(int index) async {
         ),
       ),
       child: InkWell(
-        onTap: () => _showGameModeSelection(),
+        onTap: menuTap(_showGameModeSelection),
         borderRadius: BorderRadius.circular(12),
         child: Padding(
           padding: EdgeInsets.symmetric(
@@ -9416,7 +9657,7 @@ void _instantPlayCard(int index) async {
                     minimumSize: const Size(double.infinity, 52),
                     elevation: 4,
                   ),
-                  onPressed: _searchForGame,
+                  onPressed: menuTap(_searchForGame),
                   child: const Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
@@ -9473,7 +9714,7 @@ void _instantPlayCard(int index) async {
                           side: const BorderSide(color: Colors.white24),
                           minimumSize: const Size(0, 44),
                         ),
-                        onPressed: _createRoom,
+                        onPressed: menuTap(_createRoom),
                         child: const Text('Create', style: TextStyle(fontFamily: GameVisuals.fontFamily)),
                       ),
                     ),
@@ -9486,6 +9727,7 @@ void _instantPlayCard(int index) async {
                           minimumSize: const Size(0, 44),
                         ),
                         onPressed: () {
+                          MenuSound.play();
                           setState(() {
                             showJoinRoom = true;
                             showRoomSelection = false;
@@ -9498,7 +9740,7 @@ void _instantPlayCard(int index) async {
                 ),
                 const SizedBox(height: 16),
                 TextButton(
-                  onPressed: _cancelRoomSelection,
+                  onPressed: menuTap(_cancelRoomSelection),
                   child: const Text(
                     'Cancel',
                     style: TextStyle(color: Colors.white54, fontFamily: GameVisuals.fontFamily),
@@ -9574,6 +9816,7 @@ void _instantPlayCard(int index) async {
                   const SizedBox(height: 24),
                   TextButton(
                     onPressed: () {
+                      MenuSound.play();
                       _leaveRoom(); // This now handles cleanup properly
                     },
                     child: const Text(
@@ -9588,12 +9831,13 @@ void _instantPlayCard(int index) async {
                       foregroundColor: Colors.white,
                       minimumSize: const Size(double.infinity, 48),
                     ),
-                    onPressed: _createRoom,
+                    onPressed: menuTap(_createRoom),
                     child: const Text('Create', style: TextStyle(fontFamily: GameVisuals.fontFamily)),
                   ),
                   const SizedBox(height: 16),
                   TextButton(
                     onPressed: () {
+                      MenuSound.play();
                       setState(() {
                         showCreateRoom = false;
                         showRoomSelection = true;
@@ -9685,6 +9929,7 @@ void _instantPlayCard(int index) async {
                     minimumSize: const Size(double.infinity, 48),
                   ),
                   onPressed: () {
+                    MenuSound.play();
                     if (roomCodeController.text.trim().isNotEmpty) {
                       _joinRoom(roomCodeController.text.trim());
                     }
@@ -9694,6 +9939,7 @@ void _instantPlayCard(int index) async {
                 const SizedBox(height: 16),
                 TextButton(
                   onPressed: () {
+                    MenuSound.play();
                     setState(() {
                       showJoinRoom = false;
                       showRoomSelection = true;
@@ -9718,6 +9964,11 @@ void _instantPlayCard(int index) async {
 
   @override
 Widget build(BuildContext context) {
+  // The deal sound belongs to a game on screen; never let it outlive that.
+  if (showInitialOverlay && _dealPlayer != null) _stopDealSound();
+  // Hexed trial: tell every card face which card is cursed (none on the menu).
+  HexedCard.rank = (gameMode == 'trials' && !showInitialOverlay) ? hexedRank(_trial) : null;
+  CharmedCard.rank = (gameMode == 'trials' && !showInitialOverlay) ? charmedRank(_trial) : null;
   final screenSize = MediaQuery.of(context).size;
   final screenWidth = screenSize.width;
   final screenHeight = screenSize.height;
@@ -10140,7 +10391,7 @@ Widget build(BuildContext context) {
     ),
     // Tactile opening deal: the deck at the centre of the board.
     if (_tactileDealElapsedMs() case final dealMs?)
-      if (dealMs < TactileDealTiming.totalMs(_tactileDealCount()) && _tactileDealCount() > 0)
+      if (dealMs < TactileDealTiming.totalMs(_tactileDealCount()) && _tactileDealCount() > 0 && _startDealSound())
         Positioned.fill(
           key: const ValueKey('tactile_deck_slot'),
           child: OverflowBox(
@@ -10696,6 +10947,7 @@ Widget build(BuildContext context) {
                     ),
                   ),
                   onPressed: () {
+                    MenuSound.play();
                     setState(() {
                       showInitialOverlay = false;
                     });
@@ -10941,6 +11193,7 @@ Widget build(BuildContext context) {
                   onPressed: (showSettings || showLeaderboard)
                       ? null
                       : () {
+                          MenuSound.play();
                           setState(() {
                             showSettings = true;
                           });
@@ -10957,7 +11210,8 @@ Widget build(BuildContext context) {
             Positioned.fill(
               child: _ScaleInOverlay(
                 child: Container(
-                  color: GameVisuals.isTactile ? GameVisuals.homeScrim : Colors.transparent,
+                  // No extra scrim: the home overlay underneath is already dimmed.
+                  color: Colors.transparent,
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
@@ -11042,7 +11296,7 @@ Widget build(BuildContext context) {
                         ),
                         const SizedBox(height: 8),
                         TextButton(
-                          onPressed: _openLeaderboardFromSettings,
+                          onPressed: menuTap(_openLeaderboardFromSettings),
                           child: Text(
                             '> Leaderboard <',
                             style: TextStyle(
@@ -11217,6 +11471,7 @@ Widget build(BuildContext context) {
                         const SizedBox(height: 8),
                         TextButton.icon(
                           onPressed: () async {
+                            MenuSound.play();
                             setState(() => showSettings = false);
                             try {
                               await launchUrl(
@@ -11238,6 +11493,7 @@ Widget build(BuildContext context) {
                         const SizedBox(height: 8),
                         TextButton(
                           onPressed: () async {
+                            MenuSound.play();
                             setState(() => showSettings = false);
                             final newNick = await _showNicknameEntryDialog(
                               initialNickname: arcadePlayerNickname ?? '',
@@ -11269,6 +11525,7 @@ Widget build(BuildContext context) {
                             children: [
                               IconButton(
                                 onPressed: () {
+                                  MenuSound.play();
                                   setState(() {
                                     showSettings = false;
                                   });
@@ -11340,7 +11597,7 @@ if (!showInitialOverlay && !isTutorialActive)
       iconSize: isMobile ? 23 : 27,
       color: const Color.fromARGB(220, 255, 255, 255),
       tooltip: 'Exit to Menu',
-      onPressed: _handleGlobalExit,
+      onPressed: menuTap(_handleGlobalExit),
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints(),
       splashRadius: isMobile ? 16 : 18,
@@ -11483,6 +11740,7 @@ Widget _buildRuleItemWithLink(String text, String url) {
       Expanded(
         child: GestureDetector(
           onTap: () async {
+            MenuSound.play();
             final Uri uri = Uri.parse(url);
             try {
               await launchUrl(
@@ -11890,6 +12148,9 @@ class AnimatedModifierCard extends StatefulWidget {
   final bool isSelected;
   final String? cardBackAsset;
 
+  /// Position in the row, left to right. Staggers the opening flip.
+  final int flipIndex;
+
   const AnimatedModifierCard({
     super.key,
     required this.modifierType,
@@ -11900,6 +12161,7 @@ class AnimatedModifierCard extends StatefulWidget {
     this.isSmallPhone = false,
     this.isSelected = false,
     this.cardBackAsset,
+    this.flipIndex = 0,
   });
 
   @override
@@ -11922,7 +12184,8 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
     _flipAnimation = Tween<double>(begin: 0.0, end: pi).animate(
       CurvedAnimation(parent: _controller, curve: Curves.easeInOut),
     );
-    Future.delayed(const Duration(milliseconds: 200), () {
+    // Left-most card turns first; each one after follows a hair later.
+    Future.delayed(Duration(milliseconds: 200 + widget.flipIndex * 70), () {
       if (mounted) _controller.forward();
     });
   }
@@ -12233,7 +12496,10 @@ class _NicknameEntryDialogState extends State<_NicknameEntryDialog> {
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 TextButton(
-                  onPressed: () => Navigator.of(context).pop(null),
+                  onPressed: () {
+                    MenuSound.play();
+                    Navigator.of(context).pop(null);
+                  },
                   style: TextButton.styleFrom(
                     foregroundColor: Colors.white70,
                   ),
@@ -12242,7 +12508,10 @@ class _NicknameEntryDialogState extends State<_NicknameEntryDialog> {
                 const SizedBox(width: 16),
                 ElevatedButton(
                   onPressed: isValid
-                      ? () => Navigator.of(context).pop(text.trim().isEmpty ? null : text.trim())
+                      ? () {
+                          MenuSound.play();
+                          Navigator.of(context).pop(text.trim().isEmpty ? null : text.trim());
+                        }
                       : null,
                   style: ElevatedButton.styleFrom(
                     backgroundColor: _cyan,
@@ -12497,7 +12766,7 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
                   ),
                   const SizedBox(height: 16),
                   TextButton(
-                    onPressed: widget.onClose,
+                    onPressed: menuTap(widget.onClose),
                     style: TextButton.styleFrom(
                       foregroundColor: _cyan,
                     ),
@@ -12946,7 +13215,7 @@ class _GameOverOverlayState extends State<_GameOverOverlay>
                                 vertical: widget.isMobile ? 12 : 16,
                               ),
                             ),
-                            onPressed: widget.onNextGame,
+                            onPressed: menuTap(widget.onNextGame),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
@@ -13093,7 +13362,7 @@ class _AnimatedPressButtonState extends State<_AnimatedPressButton>
                 padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 14),
                 elevation: _isPressed ? 2 : 6,
               ),
-              onPressed: widget.onPressed,
+              onPressed: menuTap(widget.onPressed),
               child: Text(
                 widget.waitingForRematch ? 'Waiting for opponent...' : widget.readyLabel,
                 style: const TextStyle(
@@ -14238,13 +14507,36 @@ class _TutorialOverlayState extends State<_TutorialOverlay> {
             ],
           ),
         ),
+        // Subtle fast-forward: skips the whole tutorial to the main menu.
+        Positioned(
+          bottom: widget.isMobile ? 4 : 12,
+          right: widget.isMobile ? 4 : 12,
+          child: SafeArea(
+            child: Semantics(
+              button: true,
+              label: 'Skip tutorial',
+              child: GestureDetector(
+                key: const ValueKey('tutorial-fast-forward'),
+                behavior: HitTestBehavior.opaque,
+                onTap: menuTap(widget.onSkipTutorial),
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: CustomPaint(
+                    size: widget.isMobile ? const Size(18, 13.5) : const Size(21, 15),
+                    painter: _FastForwardPainter(tactile: GameVisuals.isTactile),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
         if (widget.showSkipButton)
           Positioned(
             top: widget.isMobile ? 8 : 12,
             right: widget.isMobile ? 8 : 12,
             child: SafeArea(
               child: TextButton(
-                onPressed: widget.onSkipTutorial,
+                onPressed: menuTap(widget.onSkipTutorial),
                 style: TextButton.styleFrom(
                   backgroundColor: GameVisuals.isTactile ? TactilePalette.cream : Colors.black38,
                   side: GameVisuals.isTactile ? const BorderSide(color: TactilePalette.ink, width: 3) : null,
@@ -14262,6 +14554,64 @@ class _TutorialOverlayState extends State<_TutorialOverlay> {
       ],
     );
   }
+}
+
+/// Fast-forward glyph drawn by hand (two chevron triangles) so it never
+/// depends on the icon font. Cream with an ink outline in Tactile, white with a
+/// soft shadow otherwise, like the tutorial step counter.
+class _FastForwardPainter extends CustomPainter {
+  final bool tactile;
+
+  _FastForwardPainter({required this.tactile});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width, h = size.height;
+    final tri = w * 0.46;
+    final path = Path();
+    for (final x in [0.0, w - tri]) {
+      path
+        ..moveTo(x, 0)
+        ..lineTo(x + tri, h / 2)
+        ..lineTo(x, h)
+        ..close();
+    }
+    if (tactile) {
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = TactilePalette.ink
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 3.5
+          ..strokeJoin = StrokeJoin.round,
+      );
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = TactilePalette.cream
+          ..style = PaintingStyle.fill,
+      );
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = TactilePalette.cream
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2
+          ..strokeJoin = StrokeJoin.round,
+      );
+    } else {
+      canvas.drawPath(
+        path.shift(const Offset(1, 1.5)),
+        Paint()
+          ..color = Colors.black54
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2),
+      );
+      canvas.drawPath(path, Paint()..color = Colors.white);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _FastForwardPainter old) => old.tactile != tactile;
 }
 
 class _SpotlightPainter extends CustomPainter {
