@@ -37,6 +37,11 @@ int? tactileCardNumber(String value) {
   if (v == 'a') {
     return (big: '1(4)', index: '1(4)', caption: null, color: TactilePalette.numeral(14));
   }
+  final half = double.tryParse(v);
+  if (half != null && half != half.roundToDouble()) {
+    final text = half.toString();
+    return (big: text, index: text, caption: null, color: TactilePalette.xlGrey);
+  }
   final n = tactileCardNumber(v);
   if (n == null) {
     return (big: value.toUpperCase(), index: value.toUpperCase(), caption: null, color: TactilePalette.ink);
@@ -79,18 +84,29 @@ class TactileCardFace extends StatelessWidget {
     final both = hexedMatch && charmedMatch;
     final hexed = hexedMatch && !both;
     final charmed = !hexedMatch && charmedMatch || both;
+    // XL cards are grey with cream type; they never take an equipped inversion.
+    final xl = !hexed && !charmed && isXlCardRank(value);
+    // Downsized .5 ranks: cream face, XL grey numeral.
+    final halfRank = !hexed && !charmed && !xl && isHalfValueRank(value);
     final showInverted = !hexed &&
         !charmed &&
+        !xl &&
+        !halfRank &&
         (inverted ||
             (wearEquip && InversionEquip.matchesCard(value, isJoker: isJoker)) ||
             InversionEquip.cardMatches(equippedId, value, isJoker: isJoker));
-    final numberColor =
-        (showInverted || hexed || charmed) ? TactilePalette.cream : label.color;
+    final numberColor = showInverted || hexed || charmed || xl
+        ? TactilePalette.cream
+        : halfRank
+            ? TactilePalette.xlGrey
+            : label.color;
     final fill = hexed
         ? TactilePalette.hexedBlack
         : charmed
             ? TactilePalette.charmedSeafoam
-            : (showInverted ? label.color : TactilePalette.cream);
+            : xl
+                ? TactilePalette.xlGrey
+                : (showInverted ? label.color : TactilePalette.cream);
     return Center(
       child: AspectRatio(
         aspectRatio: kTactileCardAspect,
@@ -106,7 +122,7 @@ class TactileCardFace extends StatelessWidget {
             Shadow(color: TactilePalette.ink, offset: Offset(-1 * s, 3.5 * s)),
           ];
           return CustomPaint(
-            painter: _CardFacePainter(scale: s, depth: depth, fill: fill, hexed: hexed, charmed: charmed, split: both),
+            painter: _CardFacePainter(scale: s, depth: depth, fill: fill, hexed: hexed, charmed: charmed, xl: xl, split: both),
             child: SizedBox(
               width: w,
               height: c.maxHeight,
@@ -233,12 +249,13 @@ class _Index extends StatelessWidget {
 }
 
 class _CardFacePainter extends CustomPainter {
-  _CardFacePainter({required this.scale, required this.depth, required this.fill, this.hexed = false, this.charmed = false, this.split = false});
+  _CardFacePainter({required this.scale, required this.depth, required this.fill, this.hexed = false, this.charmed = false, this.xl = false, this.split = false});
   final double scale;
   final double depth;
   final Color fill;
   final bool hexed;
   final bool charmed;
+  final bool xl;
   final bool split;
 
   @override
@@ -257,8 +274,10 @@ class _CardFacePainter extends CustomPainter {
           ? const Color(0x1FFFFFFF)
           : charmed
               ? const Color(0x59FFFFFF)
-              : const Color(0xCCFFFFFF),
-      shade: (hexed || charmed) ? const Color(0x00000000) : const Color(0x38B2803C),
+              : xl
+                  ? const Color(0x40FFFFFF)
+                  : const Color(0xCCFFFFFF),
+      shade: (hexed || charmed || xl) ? const Color(0x00000000) : const Color(0x38B2803C),
       splitFill: split ? TactilePalette.hexedBlack : null,
     );
     // Inner keyline.
@@ -273,14 +292,16 @@ class _CardFacePainter extends CustomPainter {
             ? TactilePalette.cream.withValues(alpha: 0.18)
             : charmed
                 ? TactilePalette.cream.withValues(alpha: 0.35)
-                : TactilePalette.ink.withValues(alpha: 0.12),
+                : xl
+                    ? TactilePalette.cream.withValues(alpha: 0.28)
+                    : TactilePalette.ink.withValues(alpha: 0.12),
     );
   }
 
   @override
   bool shouldRepaint(_CardFacePainter old) =>
       old.scale != scale || old.depth != depth || old.fill != fill ||
-      old.hexed != hexed || old.charmed != charmed || old.split != split;
+      old.hexed != hexed || old.charmed != charmed || old.xl != xl || old.split != split;
 }
 
 /// A locked slot in the Unlocks gallery: the plain cream slab and a lock.
@@ -588,6 +609,14 @@ class _CardBackPainter extends CustomPainter {
       return (label: '−½', caption: 'MINUS ½', color: TactilePalette.lavender);
     case '+1.5':
       return (label: '+1.5', caption: 'PLUS 1.5', color: TactilePalette.mint);
+    case 'copycat':
+      return (label: 'C', caption: 'COPYCAT', color: TactilePalette.sky);
+    case 'downsize':
+      return (label: '↓', caption: 'DOWNSIZE', color: TactilePalette.lavender);
+    case 'upsize':
+      return (label: '↑', caption: 'UPSIZE', color: TactilePalette.mint);
+    case '±4':
+      return (label: '±4', caption: 'PLUS/MINUS', color: TactilePalette.orange);
   }
   if (type.startsWith('-')) {
     return (label: '−${type.substring(1)}', caption: 'MINUS ${type.substring(1)}', color: TactilePalette.lavender);
@@ -596,6 +625,96 @@ class _CardBackPainter extends CustomPainter {
     return (label: type, caption: 'PLUS ${type.substring(1)}', color: TactilePalette.mint);
   }
   return (label: type.toUpperCase(), caption: '', color: TactilePalette.sky);
+}
+
+bool tactileUsesSizeModIcon(String type) => type == 'upsize' || type == 'downsize';
+
+/// Pixel circle+chevron (no asset load) for Upsize / Downsize tiles.
+Widget tactileSizeModIcon({
+  required String type,
+  required Color color,
+  required double size,
+  double opacity = 1,
+}) {
+  return Opacity(
+    opacity: opacity,
+    child: CustomPaint(
+      size: Size.square(size),
+      painter: _SizeModIconPainter(
+        color: color,
+        pointUp: type != 'downsize',
+      ),
+    ),
+  );
+}
+
+/// 32×32 ink mask sampled from the size-mod reference (up chevron in a ring).
+const List<int> _kSizeModIconRows = <int>[
+  0x00000000,
+  0x003FFC00,
+  0x003FFC00,
+  0x01FFFF80,
+  0x03F00FC0,
+  0x03F00FC0,
+  0x0F8001F0,
+  0x1E000078,
+  0x1E000078,
+  0x1C000038,
+  0x7C01803E,
+  0x7C01803E,
+  0x7007E00E,
+  0x700FF00E,
+  0x700FF00E,
+  0x703E7C0E,
+  0x70781E0E,
+  0x70700E0E,
+  0x70700E0E,
+  0x7000000E,
+  0x7C00003E,
+  0x7C00003E,
+  0x1C000038,
+  0x1E000078,
+  0x1E000078,
+  0x0F8001F0,
+  0x03F00FC0,
+  0x03F00FC0,
+  0x01FFFF80,
+  0x003FFC00,
+  0x003FFC00,
+  0x00000000,
+];
+
+class _SizeModIconPainter extends CustomPainter {
+  _SizeModIconPainter({required this.color, required this.pointUp});
+
+  final Color color;
+  final bool pointUp;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..isAntiAlias = false
+      ..filterQuality = FilterQuality.none;
+    final cell = size.shortestSide / 32;
+    final ox = (size.width - cell * 32) / 2;
+    final oy = (size.height - cell * 32) / 2;
+    for (var y = 0; y < 32; y++) {
+      final srcY = pointUp ? y : 31 - y;
+      final row = _kSizeModIconRows[srcY];
+      for (var x = 0; x < 32; x++) {
+        if ((row & (1 << (31 - x))) == 0) continue;
+        canvas.drawRect(
+          Rect.fromLTWH(ox + x * cell, oy + y * cell, cell + 0.2, cell + 0.2),
+          paint,
+        );
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _SizeModIconPainter oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.pointUp != pointUp;
 }
 
 /// Small coloured chip used for the opponent's modifiers. Same fill as the
@@ -620,6 +739,7 @@ class TactileModChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final long = label.length > 3;
+    final chipInk = ink.withValues(alpha: used && !InversionEquip.matchesMod(type) ? 0.5 : 1);
     return Container(
       width: 30,
       height: 24,
@@ -630,15 +750,17 @@ class TactileModChip extends StatelessWidget {
         boxShadow: const [BoxShadow(color: TactilePalette.ink, offset: Offset(0, 3))],
       ),
       child: Center(
-        child: GlyphText(
-          label,
-          style: TextStyle(
-            fontFamily: GameVisuals.fontFamily,
-            color: ink.withValues(alpha: used && !InversionEquip.matchesMod(type) ? 0.5 : 1),
-            fontSize: long ? 9 : 12,
-            height: 1,
-          ),
-        ),
+        child: tactileUsesSizeModIcon(type)
+            ? tactileSizeModIcon(type: type, color: chipInk, size: 16)
+            : GlyphText(
+                label,
+                style: TextStyle(
+                  fontFamily: GameVisuals.fontFamily,
+                  color: chipInk,
+                  fontSize: long ? 9 : 12,
+                  height: 1,
+                ),
+              ),
       ),
     );
   }
@@ -679,18 +801,25 @@ class TactileModifierFace extends StatelessWidget {
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: GlyphText(
-                    st.label,
-                    style: TextStyle(
-                      fontFamily: GameVisuals.fontFamily,
-                      fontSize: labelSize,
-                      height: 1,
-                      color: showInverted ? st.color : TactilePalette.ink,
+                if (tactileUsesSizeModIcon(type))
+                  tactileSizeModIcon(
+                    type: type,
+                    color: showInverted ? st.color : TactilePalette.ink,
+                    size: (30 * s).clamp(18.0, 36.0),
+                  )
+                else
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: GlyphText(
+                      st.label,
+                      style: TextStyle(
+                        fontFamily: GameVisuals.fontFamily,
+                        fontSize: labelSize,
+                        height: 1,
+                        color: showInverted ? st.color : TactilePalette.ink,
+                      ),
                     ),
                   ),
-                ),
                 if (st.caption.isNotEmpty) SizedBox(height: 3 * s),
                 if (st.caption.isNotEmpty)
                   FittedBox(

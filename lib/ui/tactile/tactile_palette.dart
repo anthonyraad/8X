@@ -39,6 +39,9 @@ class TactilePalette {
   /// Face of a charmed card in a Charmed trial (cream type on this).
   static const Color charmedSeafoam = Color(0xFF3FB68B);
 
+  /// Face of an XL card (15-20): grey slab with cream type.
+  static const Color xlGrey = Color(0xFF6A6478);
+
   /// Corner brackets on card backs stay black, as on the real card backs.
   static const Color bracket = Color(0xFF15111C);
 

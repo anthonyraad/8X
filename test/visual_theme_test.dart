@@ -879,6 +879,41 @@ void main() {
       expect(find.byType(TactileCardFace), findsNothing);
     });
 
+    testWidgets('swiping back across the home fan flips cards again without lifting', (tester) async {
+      await pumpHero(tester, values: ['7', '10', 'a']);
+      final left = tester.getCenter(find.byKey(const ValueKey('tactile-home-card-0')));
+      final mid = tester.getCenter(find.byKey(const ValueKey('tactile-home-card-1')));
+      final right = tester.getCenter(find.byKey(const ValueKey('tactile-home-card-2')));
+      final start = Offset(left.dx - 40, left.dy);
+      final gesture = await tester.startGesture(start);
+      for (final t in [0.2, 0.4, 0.6, 0.8, 1.0]) {
+        await gesture.moveTo(Offset.lerp(start, Offset(right.dx + 20, right.dy), t)!);
+        await tester.pump();
+      }
+      await tester.pump(kTactileHomeFlipDuration);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.byType(TactileCardBack), findsNWidgets(3));
+
+      // Same gesture, reverse across the fan: faces come back.
+      for (final t in [0.25, 0.5, 0.75, 1.0]) {
+        await gesture.moveTo(Offset.lerp(Offset(right.dx + 20, right.dy), left, t)!);
+        await tester.pump();
+        await tester.pump(kTactileHomeFlipDuration);
+      }
+      await gesture.up();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.byType(TactileCardFace), findsWidgets);
+      expect(
+        find.descendant(of: find.byKey(const ValueKey('tactile-home-card-0')), matching: find.byType(TactileCardFace)),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: find.byKey(const ValueKey('tactile-home-card-1')), matching: find.byType(TactileCardFace)),
+        findsOneWidget,
+      );
+      // Mid used only to keep positions stable if layout shifts.
+      expect(mid.dx, greaterThan(left.dx));
+    });
     testWidgets('crossing one card mid-swipe flips that card only', (tester) async {
       await pumpHero(tester, values: ['7', '10', 'a']);
       final mid = tester.getCenter(find.byKey(const ValueKey('tactile-home-card-1')));

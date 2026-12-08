@@ -1142,7 +1142,9 @@ class TactileHomeHeroState extends State<TactileHomeHero> {
 
   Offset? _pointerDown;
   bool _swipeArmed = false;
-  final List<int> _enteredThisSwipe = <int>[];
+  /// Last card under the finger this swipe. Changing cards (including back
+  /// the other way) flips again without lifting.
+  int? _lastEnteredIndex;
 
   @override
   void initState() {
@@ -1200,18 +1202,12 @@ class TactileHomeHeroState extends State<TactileHomeHero> {
 
   void _flipCard(int index) => _cardKeys[index].currentState?.flip();
 
-  void _noteEntered(int index) {
-    if (_enteredThisSwipe.contains(index)) return;
-    _enteredThisSwipe.add(index);
-    _flipCard(index);
-  }
-
   /// Home overlay forwards full-screen pointers here so a swipe may begin
-  /// anywhere and still flip every card the finger crosses.
+  /// anywhere and still flip every card the finger crosses, both ways.
   void onFanPointerDown(PointerDownEvent e) {
     _pointerDown = e.position;
     _swipeArmed = false;
-    _enteredThisSwipe.clear();
+    _lastEnteredIndex = null;
   }
 
   void onFanPointerMove(PointerMoveEvent e) {
@@ -1222,12 +1218,19 @@ class TactileHomeHeroState extends State<TactileHomeHero> {
       _swipeArmed = true;
     }
     final idx = _cardIndexBand(e.position);
-    if (idx != null) _noteEntered(idx);
+    if (idx == null) {
+      // Left the fan band; coming back onto a card can flip it again.
+      _lastEnteredIndex = null;
+      return;
+    }
+    if (idx == _lastEnteredIndex) return;
+    _lastEnteredIndex = idx;
+    _flipCard(idx);
   }
 
   void onFanPointerEnd(PointerEvent e) {
     _pointerDown = null;
-    _enteredThisSwipe.clear();
+    _lastEnteredIndex = null;
     _swipeArmed = false;
   }
 

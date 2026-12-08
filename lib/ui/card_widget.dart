@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'tactile/tactile_cards.dart';
+import 'trials.dart';
 import 'visual_theme.dart';
 
 class CardWidget extends StatelessWidget {
@@ -28,7 +29,8 @@ class CardWidget extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (GameVisuals.isTactile && !isPrize) {
+    // XL cards have no classic PNG; always draw the grey Tactile face.
+    if ((GameVisuals.isTactile || isXlCardRank(value)) && !isPrize) {
       return SizedBox(
         width: 100,
         height: 150,

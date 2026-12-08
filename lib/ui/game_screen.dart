@@ -96,6 +96,8 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   bool _trialScoredWithMod = false;
   bool _trialFinalPlayOk = false;
   bool _trialModUsedThisTurn = false;
+  /// Copycat may fire only once per player turn.
+  bool _copycatUsedThisTurn = false;
   int _trialModRemaining = 0;
   bool _trialEquipPending = false;
   /// Latched when [loadTrial] runs: this run started a previously completed trial.
@@ -249,6 +251,10 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   Timer? turnTimer;
   Timer? _openingDealGate;
   int timerSeconds = 8;
+  /// Last player-turn seconds used for Binary faces (frozen on opponent turn).
+  int _binaryFaceSeconds = 8;
+  /// Player-turn clock length when the turn started (climb offset baseline).
+  int _playerTurnStartSeconds = 8;
   int currentHandSize = 2;
   Map<String, int> playedCardCounts = {}; // Track all cards played
   List<String> gameHistory = []; // Complete sequence of plays
@@ -362,6 +368,10 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
       'draw1': 'drawOne',
       'rewind': 'rewind',
       'mulligan': 'mulligan',
+      'copycat': 'copycat',
+      'downsize': 'downsize',
+      'upsize': 'upsize',
+      '±4': 'plusMinusFour',
     };
 
     return keyMapping;
@@ -830,14 +840,64 @@ Future<void> _savePlaymatProgress() async {
   } catch (_) {}
 }
 
-static const List<(String message, String emphasis)> _playmatLockCopy = [
-  ('Win 3 consecutive perfect Sharp games to unlock.', '3 consecutive perfect Sharp games'),
-  ('Win 50 Sharp games to unlock.', '50 Sharp games'),
-  ('Win 50 multiplayer games to unlock.', '50 multiplayer games'),
-  ('Complete every trial to unlock.', 'every trial'),
-  ('Reach an Arcade score of 5000 to unlock.', '5000'),
-  ('Get every unlock.', 'every unlock'),
-];
+/// How many of the unlocks required by playmat 6 the player already owns.
+int get _everyOtherUnlockProgress {
+  var n = 0;
+  if (unlockedOnyx) n++;
+  if (unlockedAmber) n++;
+  if (unlockedAmethyst) n++;
+  if (unlockedOpal) n++;
+  if (unlockedEmerald) n++;
+  if (unlockedSapphire) n++;
+  if (unlockedRuby) n++;
+  if (unlockedAmetrine) n++;
+  for (final rank in TrialSpec.uniqueCardRanks) {
+    if (unlockedInversions.contains('card:$rank')) n++;
+  }
+  for (final modifier in TrialSpec.modifiers) {
+    if (unlockedInversions.contains('mod:$modifier')) n++;
+  }
+  for (var i = 0; i < 5; i++) {
+    if (unlockedPlaymats.contains(GameVisuals.playmatRecolors[i])) n++;
+  }
+  return n;
+}
+
+int get _everyOtherUnlockTotal =>
+    8 + TrialSpec.uniqueCardRanks.length + TrialSpec.modifiers.length + 5;
+
+/// Locked-playmat toast copy, with live progress where it applies.
+(String message, String emphasis) _playmatLockToast(int index) {
+  switch (index) {
+    case 0:
+      const emphasis = '3 consecutive perfect Sharp games';
+      return ('Win $emphasis to unlock.', emphasis);
+    case 1:
+      final n = totalWins.clamp(0, 50);
+      const emphasis = '50 Sharp games';
+      return ('Win $emphasis to unlock. ($n/50)', emphasis);
+    case 2:
+      final n = multiplayerWins.clamp(0, 50);
+      const emphasis = '50 multiplayer games';
+      return ('Win $emphasis to unlock. ($n/50)', emphasis);
+    case 3:
+      final total = kTrialCompletionIds.length;
+      final n = completedTrials.intersection(kTrialCompletionIds).length.clamp(0, total);
+      const emphasis = 'every trial';
+      return ('Complete $emphasis to unlock. ($n/$total)', emphasis);
+    case 4:
+      final score = arcadeScore > arcadeHighScore ? arcadeScore : arcadeHighScore;
+      final n = score.clamp(0, 5000);
+      const emphasis = '5000';
+      return ('Reach an Arcade score of $emphasis to unlock. ($n/5000)', emphasis);
+    case 5:
+      final n = _everyOtherUnlockProgress.clamp(0, _everyOtherUnlockTotal);
+      const emphasis = 'every unlock';
+      return ('Get $emphasis. ($n/$_everyOtherUnlockTotal)', emphasis);
+    default:
+      return ('Locked.', 'Locked');
+  }
+}
 
 bool get _ownsEveryOtherUnlock {
   if (!unlockedOnyx ||
@@ -887,7 +947,7 @@ void _unlockPlaymatsIfNeeded() {
 
 void _showPlaymatLocked(int index) {
   if (!mounted) return;
-  final copy = _playmatLockCopy[index];
+  final copy = _playmatLockToast(index);
   ScaffoldMessenger.of(context)
     ..hideCurrentSnackBar()
     ..showSnackBar(gameSnackBar(copy.$1, emphasis: copy.$2));
@@ -3445,6 +3505,7 @@ void _checkAndUpdateHighScore() {
       _trialScoredWithMod = false;
       _trialFinalPlayOk = false;
       _trialModUsedThisTurn = false;
+      _copycatUsedThisTurn = false;
       _trialModRemaining = 0;
       _trialEquipPending = false;
       _trialWasCompleted = false;
@@ -3619,6 +3680,7 @@ void _checkAndUpdateHighScore() {
       _trialScoredWithMod = false;
       _trialFinalPlayOk = false;
       _trialModUsedThisTurn = false;
+      _copycatUsedThisTurn = false;
       _trialModRemaining = 0;
       _trialEquipPending = false;
       _trialWasCompleted = wasCompleted;
@@ -3634,7 +3696,11 @@ void _checkAndUpdateHighScore() {
   }
 
   void _beginTrial({required bool keepStreak, bool rotateBackground = false}) {
-    loadTrial(TrialSpec.roll(Random()), streak: keepStreak ? null : 0, rotateBackground: rotateBackground);
+    loadTrial(
+      TrialSpec.roll(Random(), openingRun: !keepStreak),
+      streak: keepStreak ? null : 0,
+      rotateBackground: rotateBackground,
+    );
   }
 
   void _dismissTrialsBriefing() {
@@ -3668,7 +3734,8 @@ void _checkAndUpdateHighScore() {
     }
     final modCount = trialModifierCount(spec.kind);
     if (modCount != null) {
-      final pool = List<String>.from(allModifiers)..shuffle(Random());
+      final pool = List<String>.from(trialModifierPool(spec.kind) ?? allModifiers)
+        ..shuffle(Random());
       playerAvailableModifiers = pool.take(modCount).toList();
       opponentAvailableModifiers = pool.skip(modCount).take(modCount).toList();
       playerModifiers = {for (final m in playerAvailableModifiers) m: false};
@@ -3697,6 +3764,37 @@ void _checkAndUpdateHighScore() {
       playerPrizeCards = playerDeck.sublist(0, 3);
       playerHand = playerDeck.sublist(3, 5);
       playerDrawPile = playerDeck.sublist(5);
+    } else if (spec.kind == TrialKind.xlCards) {
+      fullDeck = xlCardsDeck(Random());
+      playerDeck = fullDeck.sublist(0, 34);
+      opponentDeck = fullDeck.sublist(34, 68);
+      playerPrizeCards = playerDeck.sublist(0, 3);
+      opponentPrizeCards = opponentDeck.sublist(0, 3);
+      playerHand = playerDeck.sublist(3, 5);
+      opponentHand = opponentDeck.sublist(3, 5);
+      playerDrawPile = playerDeck.sublist(5);
+      opponentDrawPile = opponentDeck.sublist(5);
+      if (_againstAi) {
+        opponentActualHand = List.from(opponentHand);
+        opponentActualDrawPile = List.from(opponentDrawPile);
+      }
+    } else if (spec.kind == TrialKind.binary) {
+      final pair = binaryPairFor(spec.card);
+      if (pair != null) {
+        fullDeck = binaryDeck(pair.$1, pair.$2, Random());
+        playerDeck = fullDeck.sublist(0, 34);
+        opponentDeck = fullDeck.sublist(34, 68);
+        playerPrizeCards = playerDeck.sublist(0, 3);
+        opponentPrizeCards = opponentDeck.sublist(0, 3);
+        playerHand = playerDeck.sublist(3, 5);
+        opponentHand = opponentDeck.sublist(3, 5);
+        playerDrawPile = playerDeck.sublist(5);
+        opponentDrawPile = opponentDeck.sublist(5);
+        if (_againstAi) {
+          opponentActualHand = List.from(opponentHand);
+          opponentActualDrawPile = List.from(opponentDrawPile);
+        }
+      }
     }
     // 3-card hand: deal each side one more card off the top of its draw pile.
     final handSize = trialHandSize(spec.kind);
@@ -3741,7 +3839,9 @@ void _checkAndUpdateHighScore() {
   }
 
   bool get _trialAllowsMatchingPlay =>
-      gameMode == 'trials' && _trial?.kind == TrialKind.matchingOnly;
+      gameMode == 'trials' &&
+      (_trial?.kind == TrialKind.matchingOnly ||
+          _trial?.kind == TrialKind.finishByMatching);
 
   bool _reachesFieldTarget(double result, double target) {
     return reachesFieldTarget(result, target, allowMatch: _trialAllowsMatchingPlay);
@@ -3785,39 +3885,46 @@ void _checkAndUpdateHighScore() {
         result -= values[i];
       }
     }
-    if (appliedModifier == '2x') {
-      result *= 2;
-    } else if (appliedModifier == '+3') {
-      result += 3;
-    } else if (appliedModifier == '+5') {
-      result += 5;
-    } else if (appliedModifier == '+1.5') {
-      result += 1.5;
-    } else if (appliedModifier == '-3') {
-      result -= 3;
-    } else if (appliedModifier == '-1') {
-      result -= 1;
-    } else if (appliedModifier == '+1') {
-      result += 1;
-    } else if (appliedModifier == '+11') {
-      result += 11;
-    } else if (appliedModifier == '-0.5') {
-      result -= 0.5;
-    }
     final lastVal = lastFieldCard == 'a' && lastFieldAceValue != null
         ? cardValue('a', aceOverride: lastFieldAceValue)
         : cardValue(lastFieldCard);
+    if (appliedModifier == '±4') {
+      for (final adj in [result + 4, result - 4]) {
+        final rel = fieldPlayRelation(adj, lastVal);
+        if (rel == FieldPlayRelation.doubled || rel == FieldPlayRelation.halved) {
+          return rel;
+        }
+      }
+      return null;
+    }
+    result = applyModifierValue(result, appliedModifier);
     return fieldPlayRelation(result, lastVal);
   }
 
-  void _noteTrialPoint(int prizesBefore, String? modifier, List<String> cards, List<int> aceValues) {
+  void _noteTrialPoint(
+    int prizesBefore,
+    String? modifier,
+    List<String> cards,
+    List<int> aceValues, {
+    List<String> ops = const [],
+    FieldPlayRelation? relation,
+  }) {
     final spec = _trial;
     if (gameMode != 'trials' || spec == null) return;
     if (spec.kind == TrialKind.modifierPoint && (modifier == spec.modifier || _trialModUsedThisTurn)) {
       _trialScoredWithMod = true;
     }
-    if (playerPrizeCards.isEmpty) {
-      _trialFinalPlayOk = winningPlayUsesCard(spec, cards, aceValues);
+    if (spec.kind == TrialKind.finalCard) {
+      if (scoringPlayUsesCard(spec, cards, aceValues)) {
+        _trialFinalPlayOk = true;
+      }
+    } else if (isFinishConditionTrial(spec.kind) && playerPrizeCards.isEmpty) {
+      _trialFinalPlayOk = finishPlaySatisfied(
+        spec,
+        modifier: modifier,
+        ops: ops,
+        relation: relation,
+      );
     }
     if (prizesBefore == 3 && playerPrizeCards.length == 2 && spec.kind == TrialKind.finalCard) {
       _trialEquipPending = true;
@@ -3836,6 +3943,33 @@ void _checkAndUpdateHighScore() {
     }
     if (playerHand.length > playerMaxHandSize) playerMaxHandSize = playerHand.length;
   }
+
+  /// After 1st/2nd Downsize point, next draw is high; after Upsize, next draw is low.
+  /// Only reorders an existing matching card — never invents one.
+  void _biasSizeTrialNextDraw(int prizesBefore) {
+    final spec = _trial;
+    if (gameMode != 'trials' || spec == null) return;
+    if (spec.kind != TrialKind.modifierPoint) return;
+    if (!shouldBiasSizeTrialDraw(prizesBefore)) return;
+
+    final bool Function(String) want;
+    if (spec.modifier == 'downsize') {
+      want = isDownsizeDrawBiasCard;
+    } else if (spec.modifier == 'upsize') {
+      want = isUpsizeDrawBiasCard;
+    } else {
+      return;
+    }
+
+    final idx = playerDrawPile.indexWhere(want);
+    if (idx <= 0) return;
+    final card = playerDrawPile.removeAt(idx);
+    playerDrawPile.insert(0, card);
+  }
+
+  @visibleForTesting
+  void biasSizeTrialNextDrawForTest(int prizesBefore) =>
+      _biasSizeTrialNextDraw(prizesBefore);
 
   @visibleForTesting
   void applyHexedPenaltyForTest(List<String> cards, bool forPlayer) =>
@@ -4170,9 +4304,9 @@ void _checkAndUpdateHighScore() {
   }
 
   String _cardTrialName(String rank) =>
-      rank == 'a' ? 'Finish with 1 or 14' : 'Finish with ${cardLabel(rank, null)}';
+      rank == 'a' ? 'Score with 1 or 14' : 'Score with ${cardLabel(rank, null)}';
 
-  String _modTrialName(String modifier) => 'Point with ${modifierLabel(modifier)}';
+  String _modTrialName(String modifier) => 'Score with ${modifierLabel(modifier)}';
 
   List<({String name, String asset, String requirement, bool unlocked})> get _cardbackUnlocks => [
         for (final option in kCardbackOptions)
@@ -4278,9 +4412,9 @@ void _checkAndUpdateHighScore() {
   /// Rolls a fresh trial for a new run, avoiding the one already on screen.
   void _rerollTrial() {
     final current = _trial?.label;
-    var spec = TrialSpec.roll(Random());
+    var spec = TrialSpec.roll(Random(), openingRun: true);
     for (var i = 0; i < 12 && spec.label == current; i++) {
-      spec = TrialSpec.roll(Random());
+      spec = TrialSpec.roll(Random(), openingRun: true);
     }
     loadTrial(spec, streak: 0);
   }
@@ -4972,21 +5106,8 @@ Widget buildHighScore({required bool isMobile}) {
     }
   }
 
-  double applyValueModifiers(double baseValue) {
-    double modifiedValue = baseValue;
-
-    if (activePlayerModifier == '2x') {
-      modifiedValue *= 2;
-    } else if (activePlayerModifier == '+3') {
-      modifiedValue += 3;
-    } else if (activePlayerModifier == '+5') {
-      modifiedValue += 5;
-    } else if (activePlayerModifier == '+1.5') {
-      modifiedValue += 1.5;
-    }
-
-    return modifiedValue;
-  }
+  double applyValueModifiers(double baseValue) =>
+      applyModifierValue(baseValue, activePlayerModifier);
 
   String _createPlayDescription(
       List<String> playedCards, List<String> ops, List<int> aceOverrides) {
@@ -5009,6 +5130,72 @@ Widget buildHighScore({required bool isMobile}) {
       }
       return ' ${ops[i - 1]} $cardNum';
     }).join('')}';
+  }
+
+  bool _hasModifierCharge(String modifier) {
+    if (gameMode == 'trials' &&
+        _trial?.kind == TrialKind.modifierPoint &&
+        _trial!.modifier == modifier) {
+      return _trialModRemaining > 0;
+    }
+    return !(playerModifiers[modifier] ?? true);
+  }
+
+  void _useCopycatModifier() {
+    if (!_hasModifierCharge('copycat') || !isPlayerTurn || gameOver) return;
+    if (field.isEmpty || _copycatUsedThisTurn || playerHand.length >= 3) return;
+
+    HapticFeedback.lightImpact();
+    final last = field.last;
+    final copied = last == 'a' ? '${fieldAceValue ?? 14}' : last;
+
+    setState(() {
+      _markModifierUsed('copycat');
+      _copycatUsedThisTurn = true;
+      playerHand.add(copied);
+      if (playerMaxHandSize < playerHand.length) {
+        playerMaxHandSize = playerHand.length;
+      }
+      activityLog.add('Copycat copied $copied');
+      activityLogColor = Colors.blueAccent;
+    });
+    playModifierSound();
+  }
+
+  void _useDownsizeModifier() {
+    if (!_hasModifierCharge('downsize') || !isPlayerTurn || gameOver) return;
+    if (!playerHand.any(canDownsizeCard)) return;
+
+    HapticFeedback.lightImpact();
+    setState(() {
+      _markModifierUsed('downsize');
+      for (var i = 0; i < playerHand.length; i++) {
+        final next = downsizeHandCard(playerHand[i]);
+        if (next != null) playerHand[i] = next;
+      }
+      _aceValueFromHandSwipe.clear();
+      activityLog.add('Downsized high cards');
+      activityLogColor = Colors.blueAccent;
+    });
+    playModifierSound();
+  }
+
+  void _useUpsizeModifier() {
+    if (!_hasModifierCharge('upsize') || !isPlayerTurn || gameOver) return;
+    if (!playerHand.any(canUpsizeCard)) return;
+
+    HapticFeedback.lightImpact();
+    setState(() {
+      _markModifierUsed('upsize');
+      for (var i = 0; i < playerHand.length; i++) {
+        final next = upsizeHandCard(playerHand[i]);
+        if (next != null) playerHand[i] = next;
+      }
+      _aceValueFromHandSwipe.clear();
+      activityLog.add('Upsized low cards');
+      activityLogColor = Colors.blueAccent;
+    });
+    playModifierSound();
   }
 
   void _useDrawModifier() {
@@ -5136,15 +5323,13 @@ Widget buildHighScore({required bool isMobile}) {
   void _useModifier(String modifierType) {
     if (modifierType == 'mulligan') {
       useMulliganModifier();
-    } else if (modifierType == '2x' ||
-        modifierType == '+3' ||
-        modifierType == '+5' ||
-        modifierType == '+1.5' ||
-        modifierType == '-3' ||
-        modifierType == '-1' ||
-        modifierType == '+1' ||
-        modifierType == '+11' ||
-        modifierType == '-0.5') {
+    } else if (modifierType == 'copycat') {
+      _useCopycatModifier();
+    } else if (modifierType == 'downsize') {
+      _useDownsizeModifier();
+    } else if (modifierType == 'upsize') {
+      _useUpsizeModifier();
+    } else if (isValueModifier(modifierType)) {
       _selectValueModifier(modifierType);
     } else if (modifierType == 'draw1') {
       _useDrawModifier();
@@ -5175,14 +5360,15 @@ void _handleSwipeUpModifier(String modifierType) async {
     }
   }
 
-  // Handle instant-use modifiers (mulligan, draw1, rewind)
-  if (['mulligan', 'draw1', 'rewind'].contains(modifierType)) {
+  // Handle instant-use modifiers (mulligan, draw1, rewind, copycat, size)
+  if (['mulligan', 'draw1', 'rewind', 'copycat', 'downsize', 'upsize']
+      .contains(modifierType)) {
     _useModifier(modifierType);
     return;
   }
 
   // For calculation modifiers, select it and immediately play
-  if (['-0.5', '2x', '+3', '+5', '+1.5', '-3', '-1', '+1', '+11'].contains(modifierType)) {
+  if (isValueModifier(modifierType)) {
     HapticFeedback.lightImpact();
     
     setState(() {
@@ -6279,12 +6465,66 @@ void _handleSwipeUpModifier(String modifierType) async {
   }
 
   double cardValue(String card, {int? aceOverride}) {
+    if (isBinaryCard(card)) {
+      return cardValue(_binaryResolvedFace(card), aceOverride: aceOverride);
+    }
     if (card == 'jkr') return 0.5;
     if (card == 'j') return 11;
     if (card == 'q') return 12;
     if (card == 'k') return 13;
     if (card == 'a') return aceOverride?.toDouble() ?? 14;
     return double.tryParse(card) ?? 0;
+  }
+
+  String _binaryResolvedFace(String card) {
+    final secs = isPlayerTurn ? timerSeconds : _binaryFaceSeconds;
+    return binaryFaceAt(card, secs);
+  }
+
+  List<String> _resolveBinaryCards(List<String> cards) =>
+      cards.map(_resolveHandCardForPlay).toList();
+
+  String _resolveHandCardForPlay(String card) {
+    if (isBinaryCard(card)) return _binaryResolvedFace(card);
+    if (_climbAppliesTo(card)) return _climbResolvedFace(card);
+    return card;
+  }
+
+  bool _climbAppliesTo(String card) {
+    final kind = gameMode == 'trials' ? _trial?.kind : null;
+    return kind != null && climbCardAffected(card, kind);
+  }
+
+  String _climbResolvedFace(String card) {
+    final kind = _trial?.kind;
+    if (kind == null || !isClimbTrial(kind)) return card;
+    // Reset to printed base whenever the player's timer is not running.
+    final elapsed = isPlayerTurn
+        ? (_playerTurnStartSeconds - timerSeconds).clamp(0, _playerTurnStartSeconds)
+        : 0;
+    return climbFaceAt(card, kind, elapsed);
+  }
+
+  /// Concrete readings the AI may play for [card]. Binary hybrids offer both
+  /// faces; aces offer 1 and 14. Player-hand oscillation is not consulted.
+  List<({String playCard, List<int> aceOverrides, double value})> _aiCardReadings(
+      String card) {
+    if (card == 'a') {
+      return [
+        for (final v in [1, 14])
+          (playCard: 'a', aceOverrides: [v], value: v.toDouble()),
+      ];
+    }
+    final faces = binaryAiFaces(card);
+    if (faces.isNotEmpty) {
+      return [
+        for (final face in faces)
+          (playCard: face, aceOverrides: <int>[], value: cardValue(face)),
+      ];
+    }
+    return [
+      (playCard: card, aceOverrides: <int>[], value: cardValue(card)),
+    ];
   }
 
   String buildPlayDescription(List<String> cards, List<String> ops) {
@@ -6411,33 +6651,18 @@ void _handleSwipeUpModifier(String modifierType) async {
       }
     }
 
-    if (appliedModifier == '2x') {
-      result *= 2;
-    } else if (appliedModifier == '+3') {
-      result += 3;
-    } else if (appliedModifier == '+5') {
-      result += 5;
-    } else if (appliedModifier == '+1.5') {
-      result += 1.5;
-    } else if (appliedModifier == '-3') {
-      result -= 3;
-    } else if (appliedModifier == '-1') {
-      result -= 1;
-    } else if (appliedModifier == '+1') {
-      result += 1;
-    } else if (appliedModifier == '+11') {
-      result += 11;
-    } else if (appliedModifier == '-0.5') {
-      result -= 0.5;
-    }
-    // Note: draw1 and rewind don't affect the calculation result
-
     double lastVal;
     if (lastFieldCard == 'a' && fieldAceValue != null) {
       lastVal = cardValue('a', aceOverride: fieldAceValue);
     } else {
       lastVal = cardValue(lastFieldCard);
     }
+
+    if (appliedModifier == '±4') {
+      return pm4ReachesField(result, lastVal);
+    }
+    result = applyModifierValue(result, appliedModifier);
+    // Note: draw1 and rewind don't affect the calculation result
 
     return _reachesFieldTarget(result, lastVal);
   }
@@ -6931,12 +7156,17 @@ Future<void> playOpponentPrizeCardSound() async {
         }
         return;
       }
+      if (isPlayerTurn) {
+        _binaryFaceSeconds = timerSeconds;
+        _playerTurnStartSeconds = timerSeconds;
+      }
       setState(() {});
 
       turnTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
         if (!mounted) return;
         setState(() {
           timerSeconds--;
+          if (isPlayerTurn) _binaryFaceSeconds = timerSeconds;
           if (gameMode == 'arcade') {
             arcadeSurvivalTime++; // Track survival time
           }
@@ -6956,12 +7186,17 @@ Future<void> playOpponentPrizeCardSound() async {
     }
 
     _assignTurnSeconds();
+    if (isPlayerTurn) {
+      _binaryFaceSeconds = timerSeconds;
+      _playerTurnStartSeconds = timerSeconds;
+    }
     setState(() {});
 
     turnTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!mounted) return;
       setState(() {
         timerSeconds--;
+        if (isPlayerTurn) _binaryFaceSeconds = timerSeconds;
       });
       if (timerSeconds <= 0) {
         turnTimer?.cancel();
@@ -7202,6 +7437,8 @@ Future<void> playOpponentPrizeCardSound() async {
   int get _baseHandSize => gameMode == 'trials' ? trialHandSize(_trial?.kind) : 2;
 
   String _handCardFace(String card, int index) {
+    if (isBinaryCard(card)) return _binaryResolvedFace(card);
+    if (_climbAppliesTo(card)) return _climbResolvedFace(card);
     if (card != 'a') return card;
     final locked = _trialLockedAce;
     if (locked != null) return '$locked';
@@ -7479,7 +7716,7 @@ Future<void> playOpponentPrizeCardSound() async {
     }
 
     List<String> playedCards =
-        selectedIndices.map((i) => playerHand[i]).toList();
+        _resolveBinaryCards(selectedIndices.map((i) => playerHand[i]).toList());
     List<int> aceOverrides = await promptForAceValues(playedCards, selectedIndices);
 
     // In arcade mode, don't cancel timer - it runs continuously
@@ -7502,7 +7739,7 @@ Future<void> playOpponentPrizeCardSound() async {
       return;
     }
 
-    playedCards = selectedIndices.map((i) => playerHand[i]).toList();
+    playedCards = _resolveBinaryCards(selectedIndices.map((i) => playerHand[i]).toList());
 
     while (selectedOps.length < selectedIndices.length - 1) {
       selectedOps.add('+');
@@ -7539,7 +7776,10 @@ Future<void> playOpponentPrizeCardSound() async {
           gameMode == 'trials' &&
           (_trial?.kind == TrialKind.doublesOnly ||
               _trial?.kind == TrialKind.halvesOnly ||
-              _trial?.kind == TrialKind.matchingOnly)) {
+              _trial?.kind == TrialKind.matchingOnly ||
+              _trial?.kind == TrialKind.finishByDoubling ||
+              _trial?.kind == TrialKind.finishByHalving ||
+              _trial?.kind == TrialKind.finishByMatching)) {
         playRelation = _playFieldRelation(
           playedCards,
           savedSelectedOps,
@@ -7711,8 +7951,10 @@ Future<void> playOpponentPrizeCardSound() async {
     final prizesBefore = playerPrizeCards.length;
     HapticFeedback.mediumImpact();
     playerPrizeCards.removeLast();
-    _noteTrialPoint(prizesBefore, appliedModifier, playedCards, aceOverrides);
+    _noteTrialPoint(prizesBefore, appliedModifier, playedCards, aceOverrides,
+        ops: savedSelectedOps, relation: playRelation);
     _applyCharmBonus(playedCards, forPlayer: true);
+    _biasSizeTrialNextDraw(prizesBefore);
     // Only play sound if not the final prize card
     if (playerPrizeCards.isNotEmpty) {
       playerValidPlaysCount++; // Increment counter on valid play
@@ -7834,6 +8076,7 @@ Future<void> playOpponentPrizeCardSound() async {
           message = "Opponent has no cards left!";
           isPlayerTurn = true;
           _trialModUsedThisTurn = false;
+      _copycatUsedThisTurn = false;
         });
         startTimer();
         return;
@@ -7936,10 +8179,8 @@ Future<void> playOpponentPrizeCardSound() async {
         }
 
         // Select calculation modifier for this play
-        List<String> calcModifiers = availableModifiers
-            .where((m) =>
-                ['2x', '+3', '+5', '-3', '-1', '+1', '+11', '-0.5'].contains(m))
-            .toList();
+        List<String> calcModifiers =
+            availableModifiers.where(isValueModifier).toList();
 
         if (calcModifiers.isNotEmpty &&
             shouldTryToWin &&
@@ -7951,214 +8192,113 @@ Future<void> playOpponentPrizeCardSound() async {
 
       List<Map<String, dynamic>> validPlays = [];
 
-      // STEP 1: Find ALL genuinely valid single-card plays (INCLUDING MODIFIER EFFECTS)
+      // STEP 1: Find ALL genuinely valid single-card plays (INCLUDING MODIFIER EFFECTS).
+      // Binary hybrids are searched as both faces; the player's timer is not used.
       for (int i = 0; i < opponentActualHand.length; i++) {
-        String card = opponentActualHand[i];
-
+        final card = opponentActualHand[i];
         if (field.isEmpty) {
-          // First play - any card is valid
-          validPlays.add({
-            'indices': [i],
-            'cards': [card],
-            'ops': [],
-            'aceOverrides': card == 'a' ? [14] : [],
-            'isValid': true,
-            'score': 1.0,
-            'modifier': null, // No modifiers on first play
-          });
-        } else {
-          // Need to match field card
-          String fieldCard = field.last;
-          double targetValue = fieldCard == 'a' && fieldAceValue != null
-              ? fieldAceValue!.toDouble()
-              : cardValue(fieldCard);
-
+          // Opening play: aces stay 14; Binary offers both faces (higher scores prefer).
           if (card == 'a') {
-            // Try ace as both 1 and 14
-            for (int aceVal in [1, 14]) {
-              double playValue = aceVal.toDouble();
-
-              // Try without modifier first
-              if (_reachesFieldTarget(playValue, targetValue)) {
-                validPlays.add({
-                  'indices': [i],
-                  'cards': [card],
-                  'ops': [],
-                  'aceOverrides': [aceVal],
-                  'isValid': true,
-                  'score': 3.0,
-                  'modifier': null,
-                });
-              }
-
-              // Try with modifier if available
-              if (aiModifierToUse != null) {
-                double modifiedValue =
-                    _applyModifierToValue(playValue, aiModifierToUse);
-                if (_reachesFieldTarget(modifiedValue, targetValue)) {
-                  validPlays.add({
-                    'indices': [i],
-                    'cards': [card],
-                    'ops': [],
-                    'aceOverrides': [aceVal],
-                    'isValid': true,
-                    'score': 4.0, // Higher score for modifier plays
-                    'modifier': aiModifierToUse,
-                  });
-                }
-              }
-            }
+            validPlays.add({
+              'indices': [i],
+              'cards': ['a'],
+              'ops': [],
+              'aceOverrides': [14],
+              'isValid': true,
+              'score': 1.0,
+              'modifier': null,
+            });
           } else {
-            // Regular card
-            double playValue = cardValue(card);
-
-            // Try without modifier
-            if (_reachesFieldTarget(playValue, targetValue)) {
+            for (final reading in _aiCardReadings(card)) {
               validPlays.add({
                 'indices': [i],
-                'cards': [card],
+                'cards': [reading.playCard],
                 'ops': [],
-                'aceOverrides': [],
+                'aceOverrides': List<int>.from(reading.aceOverrides),
                 'isValid': true,
-                'score': 3.0,
+                'score': isBinaryCard(card) ? reading.value : 1.0,
                 'modifier': null,
               });
             }
+          }
+          continue;
+        }
 
-            // Try with modifier
-            if (aiModifierToUse != null) {
-              double modifiedValue =
-                  _applyModifierToValue(playValue, aiModifierToUse);
-              if (_reachesFieldTarget(modifiedValue, targetValue)) {
-                validPlays.add({
-                  'indices': [i],
-                  'cards': [card],
-                  'ops': [],
-                  'aceOverrides': [],
-                  'isValid': true,
-                  'score': 4.0,
-                  'modifier': aiModifierToUse,
-                });
-              }
+        final fieldCard = field.last;
+        final targetValue = fieldCard == 'a' && fieldAceValue != null
+            ? fieldAceValue!.toDouble()
+            : cardValue(fieldCard);
+
+        for (final reading in _aiCardReadings(card)) {
+          if (_reachesFieldTarget(reading.value, targetValue)) {
+            validPlays.add({
+              'indices': [i],
+              'cards': [reading.playCard],
+              'ops': [],
+              'aceOverrides': List<int>.from(reading.aceOverrides),
+              'isValid': true,
+              'score': 3.0,
+              'modifier': null,
+            });
+          }
+          if (aiModifierToUse != null) {
+            final modifiedValue =
+                _applyModifierToValue(reading.value, aiModifierToUse);
+            if (_reachesFieldTarget(modifiedValue, targetValue)) {
+              validPlays.add({
+                'indices': [i],
+                'cards': [reading.playCard],
+                'ops': [],
+                'aceOverrides': List<int>.from(reading.aceOverrides),
+                'isValid': true,
+                'score': 4.0,
+                'modifier': aiModifierToUse,
+              });
             }
           }
         }
       }
 
-      // STEP 2: Find valid two-card combinations (including modifier effects)
+      // STEP 2: Find valid two-card combinations (including Binary face choices).
       if (opponentActualHand.length >= 2 && field.isNotEmpty) {
-        String fieldCard = field.last;
-        double targetValue = fieldCard == 'a' && fieldAceValue != null
+        final fieldCard = field.last;
+        final targetValue = fieldCard == 'a' && fieldAceValue != null
             ? fieldAceValue!.toDouble()
             : cardValue(fieldCard);
 
         for (int i = 0; i < opponentActualHand.length; i++) {
           for (int j = i + 1; j < opponentActualHand.length; j++) {
-            String card1 = opponentActualHand[i];
-            String card2 = opponentActualHand[j];
-
-            // Try both operations
-            for (String op in ['+', '-']) {
-              // Handle ace values
-              double val1 = cardValue(card1);
-              double val2 = cardValue(card2);
-
-              if (card1 == 'a') {
-                for (int aceVal in [1, 14]) {
-                  val1 = aceVal.toDouble();
-                  if (card2 == 'a') {
-                    for (int aceVal2 in [1, 14]) {
-                      val2 = aceVal2.toDouble();
-                      double result = op == '+' ? val1 + val2 : val1 - val2;
-
-                      // Try without modifier
-                      if (_reachesFieldTarget(result, targetValue)) {
-                        validPlays.add({
-                          'indices': [i, j],
-                          'cards': [card1, card2],
-                          'ops': [op],
-                          'aceOverrides': [aceVal, aceVal2],
-                          'isValid': true,
-                          'score': 2.0,
-                          'modifier': null,
-                        });
-                      }
-
-                      // Try with modifier
-                      if (aiModifierToUse != null) {
-                        double modifiedResult =
-                            _applyModifierToValue(result, aiModifierToUse);
-                        if (_reachesFieldTarget(modifiedResult, targetValue)) {
-                          validPlays.add({
-                            'indices': [i, j],
-                            'cards': [card1, card2],
-                            'ops': [op],
-                            'aceOverrides': [aceVal, aceVal2],
-                            'isValid': true,
-                            'score': 3.0, // Higher score for modifier plays
-                            'modifier': aiModifierToUse,
-                          });
-                        }
-                      }
-                    }
-                  } else {
-                    double result = op == '+' ? val1 + val2 : val1 - val2;
-
-                    if (_reachesFieldTarget(result, targetValue)) {
-                      validPlays.add({
-                        'indices': [i, j],
-                        'cards': [card1, card2],
-                        'ops': [op],
-                        'aceOverrides': [aceVal],
-                        'isValid': true,
-                        'score': 2.0,
-                        'modifier': null,
-                      });
-                    }
-
-                    if (aiModifierToUse != null) {
-                      double modifiedResult =
-                          _applyModifierToValue(result, aiModifierToUse);
-                      if (_reachesFieldTarget(modifiedResult, targetValue)) {
-                        validPlays.add({
-                          'indices': [i, j],
-                          'cards': [card1, card2],
-                          'ops': [op],
-                          'aceOverrides': [aceVal],
-                          'isValid': true,
-                          'score': 3.0,
-                          'modifier': aiModifierToUse,
-                        });
-                      }
-                    }
-                  }
-                }
-              } else if (card2 == 'a') {
-                for (int aceVal in [1, 14]) {
-                  val2 = aceVal.toDouble();
-                  double result = op == '+' ? val1 + val2 : val1 - val2;
-
+            final card1 = opponentActualHand[i];
+            final card2 = opponentActualHand[j];
+            for (final op in ['+', '-']) {
+              for (final r1 in _aiCardReadings(card1)) {
+                for (final r2 in _aiCardReadings(card2)) {
+                  final result =
+                      op == '+' ? r1.value + r2.value : r1.value - r2.value;
+                  final aceOverrides = <int>[
+                    ...r1.aceOverrides,
+                    ...r2.aceOverrides,
+                  ];
                   if (_reachesFieldTarget(result, targetValue)) {
                     validPlays.add({
                       'indices': [i, j],
-                      'cards': [card1, card2],
+                      'cards': [r1.playCard, r2.playCard],
                       'ops': [op],
-                      'aceOverrides': [aceVal],
+                      'aceOverrides': aceOverrides,
                       'isValid': true,
                       'score': 2.0,
                       'modifier': null,
                     });
                   }
-
                   if (aiModifierToUse != null) {
-                    double modifiedResult =
+                    final modifiedResult =
                         _applyModifierToValue(result, aiModifierToUse);
                     if (_reachesFieldTarget(modifiedResult, targetValue)) {
                       validPlays.add({
                         'indices': [i, j],
-                        'cards': [card1, card2],
+                        'cards': [r1.playCard, r2.playCard],
                         'ops': [op],
-                        'aceOverrides': [aceVal],
+                        'aceOverrides': List<int>.from(aceOverrides),
                         'isValid': true,
                         'score': 3.0,
                         'modifier': aiModifierToUse,
@@ -8166,43 +8306,11 @@ Future<void> playOpponentPrizeCardSound() async {
                     }
                   }
                 }
-              } else {
-                // No aces
-                double result = op == '+' ? val1 + val2 : val1 - val2;
-
-                if (_reachesFieldTarget(result, targetValue)) {
-                  validPlays.add({
-                    'indices': [i, j],
-                    'cards': [card1, card2],
-                    'ops': [op],
-                    'aceOverrides': [],
-                    'isValid': true,
-                    'score': 2.0,
-                    'modifier': null,
-                  });
-                }
-
-                if (aiModifierToUse != null) {
-                  double modifiedResult =
-                      _applyModifierToValue(result, aiModifierToUse);
-                  if (_reachesFieldTarget(modifiedResult, targetValue)) {
-                    validPlays.add({
-                      'indices': [i, j],
-                      'cards': [card1, card2],
-                      'ops': [op],
-                      'aceOverrides': [],
-                      'isValid': true,
-                      'score': 3.0,
-                      'modifier': aiModifierToUse,
-                    });
-                  }
-                }
               }
             }
           }
         }
       }
-
 
       // STEP 3: Choose the best play
       Map<String, dynamic>? chosenPlay;
@@ -8221,11 +8329,17 @@ Future<void> playOpponentPrizeCardSound() async {
         final fallbackIdx = hexedCursed == null
             ? 0
             : opponentActualHand.indexWhere((c) => c != hexedCursed).clamp(0, opponentActualHand.length - 1);
+        final fallbackRaw = opponentActualHand[fallbackIdx];
+        final fallbackReadings = _aiCardReadings(fallbackRaw);
+        final fallbackBest = fallbackRaw == 'a'
+            ? fallbackReadings.firstWhere((r) => r.value == 14,
+                orElse: () => fallbackReadings.last)
+            : fallbackReadings.reduce((a, b) => a.value >= b.value ? a : b);
         chosenPlay = {
           'indices': [fallbackIdx],
-          'cards': [opponentActualHand[fallbackIdx]],
+          'cards': [fallbackBest.playCard],
           'ops': [],
-          'aceOverrides': opponentActualHand[fallbackIdx] == 'a' ? [14] : [],
+          'aceOverrides': List<int>.from(fallbackBest.aceOverrides),
           'isValid': false, // Mark as fallback
           'score': 0.0,
           'modifier': null,
@@ -8234,7 +8348,12 @@ Future<void> playOpponentPrizeCardSound() async {
 
       // STEP 4: Execute the chosen play
       List<int> indicesToPlay = List<int>.from(chosenPlay['indices']);
-      List<String> cardsToPlay = List<String>.from(chosenPlay['cards']);
+      // Search already picked concrete Binary faces; never re-bind them to the player timer.
+      List<String> cardsToPlay = List<String>.from(chosenPlay['cards']).map((c) {
+        final faces = binaryAiFaces(c);
+        if (faces.isEmpty) return c;
+        return cardValue(faces[0]) >= cardValue(faces[1]) ? faces[0] : faces[1];
+      }).toList();
       List<String> opsToPlay = List<String>.from(chosenPlay['ops']);
       List<int> aceOverrides = List<int>.from(chosenPlay['aceOverrides']);
       bool isValidPlay = chosenPlay['isValid'];
@@ -8425,6 +8544,7 @@ Future<void> playOpponentPrizeCardSound() async {
       setState(() {
         isPlayerTurn = true;
         _trialModUsedThisTurn = false;
+      _copycatUsedThisTurn = false;
         message = "Your turn!";
         // Reset arcade shuffle for new turn
         if (gameMode == 'arcade') {
@@ -8456,30 +8576,8 @@ Future<void> playOpponentPrizeCardSound() async {
   }
 
 // Helper method to apply modifiers to calculated values
-  double _applyModifierToValue(double value, String modifier) {
-    switch (modifier) {
-      case '2x':
-        return value * 2;
-      case '+3':
-        return value + 3;
-      case '+5':
-        return value + 5;
-      case '+1.5':
-        return value + 1.5;
-      case '-3':
-        return value - 3;
-      case '-1':
-        return value - 1;
-      case '+1':
-        return value + 1;
-      case '+11':
-        return value + 11;
-      case '-0.5':
-        return value - 0.5;
-      default:
-        return value;
-    }
-  }
+  double _applyModifierToValue(double value, String modifier) =>
+      applyModifierValue(value, modifier);
 
   void toggleCardSelection(int index) {
     if (index < 0 || index >= playerHand.length) {
@@ -8670,6 +8768,20 @@ void _instantPlayCard(int index) async {
     );
   }
 
+  bool _canActivateModifier(String modifier) {
+    if (!isPlayerTurn || gameOver || !_hasModifierCharge(modifier)) return false;
+    switch (modifier) {
+      case 'copycat':
+        return field.isNotEmpty && !_copycatUsedThisTurn && playerHand.length < 3;
+      case 'downsize':
+        return playerHand.any(canDownsizeCard);
+      case 'upsize':
+        return playerHand.any(canUpsizeCard);
+      default:
+        return true;
+    }
+  }
+
   Widget buildModifierCards({required bool isMobile, bool isSmallPhone = false}) {
   // Only show modifiers when in an active game (not on overlay, search, or room selection)
   if (gameOver ||
@@ -8727,10 +8839,14 @@ void _instantPlayCard(int index) async {
                     alignment: Alignment.bottomCenter,
                     transform: Matrix4.identity()..rotateX(-0.12 * _swipeTiltAmount),
                     child: AnimatedModifierCard(
+                      key: ValueKey("mod-flip-$_gameSessionId-$i-${playerAvailableModifiers[i]}"),
                       modifierType: playerAvailableModifiers[i],
                       tooltip: _getModifierTooltip(playerAvailableModifiers[i]),
                       used: _modifierShownUsed(i),
-                      onTap: isPlayerTurn && !_modifierShownUsed(i) ? () => _useModifier(playerAvailableModifiers[i]) : null,
+                      onTap: !_modifierShownUsed(i) &&
+                              _canActivateModifier(playerAvailableModifiers[i])
+                          ? () => _useModifier(playerAvailableModifiers[i])
+                          : null,
                       isMobile: isMobile,
                       isSmallPhone: isSmallPhone,
                       isSelected: activePlayerModifier == playerAvailableModifiers[i],
@@ -8740,10 +8856,14 @@ void _instantPlayCard(int index) async {
                   ),
                 )
               : AnimatedModifierCard(
+                  key: ValueKey("mod-flip-$_gameSessionId-$i-${playerAvailableModifiers[i]}"),
                   modifierType: playerAvailableModifiers[i],
                   tooltip: _getModifierTooltip(playerAvailableModifiers[i]),
                   used: _modifierShownUsed(i),
-                  onTap: isPlayerTurn && !_modifierShownUsed(i) ? () => _useModifier(playerAvailableModifiers[i]) : null,
+                  onTap: !_modifierShownUsed(i) &&
+                          _canActivateModifier(playerAvailableModifiers[i])
+                      ? () => _useModifier(playerAvailableModifiers[i])
+                      : null,
                   isMobile: isMobile,
                   isSmallPhone: isSmallPhone,
                   isSelected: activePlayerModifier == playerAvailableModifiers[i],
@@ -8779,7 +8899,16 @@ void _instantPlayCard(int index) async {
         return '-½';
       case 'rewind':
         return 'R';
+      case 'copycat':
+        return 'C';
+      case 'downsize':
+        return '↓';
+      case 'upsize':
+        return '↑';
+      case '±4':
+        return '±4';
       default:
+        if (modifier.startsWith('+') || modifier.startsWith('-')) return modifier;
         return '?';
     }
   }
@@ -8810,7 +8939,21 @@ void _instantPlayCard(int index) async {
         return 'Subtract 0.5 from Result';
       case 'rewind':
         return 'Undo Last Field Card';
+      case 'copycat':
+        return 'Copy Field Card to Hand';
+      case 'downsize':
+        return 'Halve High Cards in Hand';
+      case 'upsize':
+        return 'Double Low Cards in Hand';
+      case '±4':
+        return 'Result ±4 (Double/Half)';
       default:
+        if (modifier.startsWith('+')) {
+          return 'Add  to Result';
+        }
+        if (modifier.startsWith('-')) {
+          return 'Subtract  from Result';
+        }
         return 'Unknown Modifier';
     }
   }
@@ -8841,7 +8984,13 @@ void _instantPlayCard(int index) async {
         return 'assets/images/+11mod.png';
       case '2x':
         return 'assets/images/2xmod.png';
+      case 'upsize':
+        return 'assets/images/upsizemod_icon.png';
+      case 'downsize':
+        return 'assets/images/downsizemod_icon.png';
       default:
+        if (modifier.startsWith('+')) return 'assets/images/+11mod.png';
+        if (modifier.startsWith('-')) return 'assets/images/-3mod.png';
         return 'assets/images/rewindmod.png';
     }
   }
@@ -8852,7 +9001,7 @@ void _instantPlayCard(int index) async {
     required bool used,
     required bool isDisabled,
   }) {
-    if (GameVisuals.isTactile) {
+    if (GameVisuals.isTactile || tactileUsesSizeModIcon(modifierType)) {
       return TactileModifierFace(type: modifierType, used: used);
     }
     Widget face = Image.asset(
@@ -9085,10 +9234,15 @@ void _instantPlayCard(int index) async {
           child: SizedBox(
             width: selectionCardWidth,
             height: selectionCardHeight,
-            child: CardWidget(
-              value: _handCardFace(cardValue, handIndex),
-              isJoker: cardValue == 'jkr',
-              wearEquip: true,
+            child: TactileBinaryShake(
+              face: _handCardFace(cardValue, handIndex),
+              enabled: isPlayerTurn &&
+                  (isBinaryCard(cardValue) || _climbAppliesTo(cardValue)),
+              child: CardWidget(
+                value: _handCardFace(cardValue, handIndex),
+                isJoker: _handCardFace(cardValue, handIndex) == 'jkr',
+                wearEquip: true,
+              ),
             ),
           ),
         ),
@@ -9609,7 +9763,7 @@ void _instantPlayCard(int index) async {
                 const SizedBox(height: 10),
                 TactileCheckRow(
                   key: const ValueKey('tactile-versus-lucky'),
-                  label: 'H3x Mode',
+                  label: '3X Mode',
                   value: luckyMode,
                   activeColor: TactilePalette.indigo,
                   checkColor: TactilePalette.cream,
@@ -10869,23 +11023,28 @@ Widget build(BuildContext context) {
                 child: SizedBox(
                   width: playerCardWidth,
                   height: playerCardHeight,
-                  child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 180),
-                    switchInCurve: Curves.easeOut,
-                    switchOutCurve: Curves.easeIn,
-                    transitionBuilder: (Widget child, Animation<double> animation) {
-                      return ScaleTransition(
-                        scale: Tween<double>(begin: 0.7, end: 1.0).animate(
-                          CurvedAnimation(parent: animation, curve: Curves.easeOutBack),
-                        ),
-                        child: child,
-                      );
-                    },
-                    child: CardWidget(
-                      key: ValueKey<String>(_handCardFace(cardValue, index)),
-                      value: _handCardFace(cardValue, index),
-                      isJoker: cardValue == 'jkr',
-                      wearEquip: true,
+                  child: TactileBinaryShake(
+                    face: _handCardFace(cardValue, index),
+                    enabled: isPlayerTurn &&
+                        (isBinaryCard(cardValue) || _climbAppliesTo(cardValue)),
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 180),
+                      switchInCurve: Curves.easeOut,
+                      switchOutCurve: Curves.easeIn,
+                      transitionBuilder: (Widget child, Animation<double> animation) {
+                        return ScaleTransition(
+                          scale: Tween<double>(begin: 0.7, end: 1.0).animate(
+                            CurvedAnimation(parent: animation, curve: Curves.easeOutBack),
+                          ),
+                          child: child,
+                        );
+                      },
+                      child: CardWidget(
+                        key: ValueKey<String>(_handCardFace(cardValue, index)),
+                        value: _handCardFace(cardValue, index),
+                        isJoker: _handCardFace(cardValue, index) == 'jkr',
+                        wearEquip: true,
+                      ),
                     ),
                   ),
                 ),
@@ -11838,8 +11997,6 @@ Widget build(BuildContext context) {
                   ),
                 ),
               ),
-            if (_trialsBriefing && _trial != null && !showInitialOverlay)
-              _buildTrialsBriefing(isMobile),
             // Persistent Exit button (visible except when on initial overlay or tutorial)
 if (!showInitialOverlay && !isTutorialActive)
   Positioned(
@@ -11884,11 +12041,15 @@ if (!showInitialOverlay && !isTutorialActive)
     ),
   ),
             Positioned(
+              key: const ValueKey('game-modifier-row'),
               bottom: isShortScreen ? 30 : (isMobile ? 45 : 65),
               left: 0,
               right: 0,
               child: buildModifierCards(isMobile: isMobile, isSmallPhone: isSmallPhone),
             ),
+            // After the board chrome so dismissing it does not remount the mod flip.
+            if (_trialsBriefing && _trial != null && !showInitialOverlay)
+              _buildTrialsBriefing(isMobile),
           ],
         ),
       ),
@@ -11923,6 +12084,9 @@ if (!showInitialOverlay && !isTutorialActive)
       case 'rewind':
         return 'R';
       default:
+        if (modifierKey.startsWith('+') || modifierKey.startsWith('-')) {
+          return modifierKey;
+        }
         return '?';
     }
   }
@@ -12487,6 +12651,10 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
         return 'assets/images/+11mod.png';
       case '2x':
         return 'assets/images/2xmod.png';
+      case 'upsize':
+        return 'assets/images/upsizemod_icon.png';
+      case 'downsize':
+        return 'assets/images/downsizemod_icon.png';
       default:
         return 'assets/images/rewindmod.png'; // fallback
     }
@@ -12604,7 +12772,7 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
       );
     }
 
-    if (GameVisuals.isTactile) {
+    if (GameVisuals.isTactile || tactileUsesSizeModIcon(widget.modifierType)) {
       faceImage = TactileModifierFace(type: widget.modifierType, used: widget.used);
     }
 

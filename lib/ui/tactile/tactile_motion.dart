@@ -417,3 +417,60 @@ class _TactileLandingCardState extends State<TactileLandingCard> with SingleTick
     );
   }
 }
+
+/// Short horizontal jitter when a Binary hybrid swaps face each second.
+class TactileBinaryShake extends StatefulWidget {
+  const TactileBinaryShake({
+    super.key,
+    required this.face,
+    required this.child,
+    this.enabled = true,
+  });
+
+  final String face;
+  final Widget child;
+  final bool enabled;
+
+  @override
+  State<TactileBinaryShake> createState() => _TactileBinaryShakeState();
+}
+
+class _TactileBinaryShakeState extends State<TactileBinaryShake>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 110),
+  );
+  late final Animation<double> _dx = TweenSequence<double>([
+    TweenSequenceItem(tween: Tween(begin: 0, end: -5.5), weight: 1),
+    TweenSequenceItem(tween: Tween(begin: -5.5, end: 5.0), weight: 1),
+    TweenSequenceItem(tween: Tween(begin: 5.0, end: -3.0), weight: 1),
+    TweenSequenceItem(tween: Tween(begin: -3.0, end: 0), weight: 1),
+  ]).animate(CurvedAnimation(parent: _c, curve: Curves.easeOut));
+
+  @override
+  void didUpdateWidget(covariant TactileBinaryShake oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.enabled && oldWidget.face != widget.face) {
+      _c.forward(from: 0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _dx,
+      builder: (context, child) => Transform.translate(
+        offset: Offset(_dx.value, 0),
+        child: child,
+      ),
+      child: widget.child,
+    );
+  }
+}
