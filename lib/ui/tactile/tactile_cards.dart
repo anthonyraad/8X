@@ -59,6 +59,7 @@ class TactileCardFace extends StatelessWidget {
     this.inverted = false,
     this.wearEquip = false,
     this.equippedId,
+    this.forceChaotic = false,
   });
 
   final String value;
@@ -74,28 +75,35 @@ class TactileCardFace extends StatelessWidget {
   /// device has not unlocked it.
   final String? equippedId;
 
+  /// Chaotic trial hand copies keep the cloudy mark while their face cycles.
+  final bool forceChaotic;
+
   @override
   Widget build(BuildContext context) {
     final label = tactileCardLabel(value, isJoker);
     // A hexed card (Hexed trial) wins over any equipped card variant.
     final hexedMatch = !inverted && HexedCard.matches(value, isJoker: isJoker);
     final charmedMatch = !inverted && CharmedCard.matches(value, isJoker: isJoker);
+    final chaoticMatch =
+        !inverted && (forceChaotic || ChaoticCard.matches(value, isJoker: isJoker));
     // Lucky Mode can curse and bless the same card: half black, half seafoam.
     final both = hexedMatch && charmedMatch;
     final hexed = hexedMatch && !both;
     final charmed = !hexedMatch && charmedMatch || both;
+    final chaotic = chaoticMatch && !hexed && !charmed;
     // XL cards are grey with cream type; they never take an equipped inversion.
-    final xl = !hexed && !charmed && isXlCardRank(value);
-    // Downsized .5 ranks: cream face, XL grey numeral.
-    final halfRank = !hexed && !charmed && !xl && isHalfValueRank(value);
+    final xl = !hexed && !charmed && !chaotic && isXlCardRank(value);
+    // Downscaled .5 ranks: cream face, XL grey numeral.
+    final halfRank = !hexed && !charmed && !chaotic && !xl && isHalfValueRank(value);
     final showInverted = !hexed &&
         !charmed &&
+        !chaotic &&
         !xl &&
         !halfRank &&
         (inverted ||
             (wearEquip && InversionEquip.matchesCard(value, isJoker: isJoker)) ||
             InversionEquip.cardMatches(equippedId, value, isJoker: isJoker));
-    final numberColor = showInverted || hexed || charmed || xl
+    final numberColor = showInverted || hexed || charmed || chaotic || xl
         ? TactilePalette.cream
         : halfRank
             ? TactilePalette.xlGrey
@@ -104,9 +112,11 @@ class TactileCardFace extends StatelessWidget {
         ? TactilePalette.hexedBlack
         : charmed
             ? TactilePalette.charmedSeafoam
-            : xl
-                ? TactilePalette.xlGrey
-                : (showInverted ? label.color : TactilePalette.cream);
+            : chaotic
+                ? TactilePalette.chaoticDarkGrey
+                : xl
+                    ? TactilePalette.xlGrey
+                    : (showInverted ? label.color : TactilePalette.cream);
     return Center(
       child: AspectRatio(
         aspectRatio: kTactileCardAspect,
@@ -122,7 +132,16 @@ class TactileCardFace extends StatelessWidget {
             Shadow(color: TactilePalette.ink, offset: Offset(-1 * s, 3.5 * s)),
           ];
           return CustomPaint(
-            painter: _CardFacePainter(scale: s, depth: depth, fill: fill, hexed: hexed, charmed: charmed, xl: xl, split: both),
+            painter: _CardFacePainter(
+              scale: s,
+              depth: depth,
+              fill: fill,
+              hexed: hexed,
+              charmed: charmed,
+              chaotic: chaotic,
+              xl: xl,
+              split: both,
+            ),
             child: SizedBox(
               width: w,
               height: c.maxHeight,
@@ -249,12 +268,22 @@ class _Index extends StatelessWidget {
 }
 
 class _CardFacePainter extends CustomPainter {
-  _CardFacePainter({required this.scale, required this.depth, required this.fill, this.hexed = false, this.charmed = false, this.xl = false, this.split = false});
+  _CardFacePainter({
+    required this.scale,
+    required this.depth,
+    required this.fill,
+    this.hexed = false,
+    this.charmed = false,
+    this.chaotic = false,
+    this.xl = false,
+    this.split = false,
+  });
   final double scale;
   final double depth;
   final Color fill;
   final bool hexed;
   final bool charmed;
+  final bool chaotic;
   final bool xl;
   final bool split;
 
@@ -262,6 +291,8 @@ class _CardFacePainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final s = scale;
     final radius = 12 * s;
+    final bodyH = size.height - depth;
+    final body = RRect.fromLTRBR(0, 0, size.width, bodyH, Radius.circular(radius));
     TactilePalette.paintSlab(
       canvas,
       size,
@@ -274,12 +305,17 @@ class _CardFacePainter extends CustomPainter {
           ? const Color(0x1FFFFFFF)
           : charmed
               ? const Color(0x59FFFFFF)
-              : xl
-                  ? const Color(0x40FFFFFF)
-                  : const Color(0xCCFFFFFF),
-      shade: (hexed || charmed || xl) ? const Color(0x00000000) : const Color(0x38B2803C),
+              : chaotic
+                  ? const Color(0x33FFFFFF)
+                  : xl
+                      ? const Color(0x40FFFFFF)
+                      : const Color(0xCCFFFFFF),
+      shade: (hexed || charmed || chaotic || xl)
+          ? const Color(0x00000000)
+          : const Color(0x38B2803C),
       splitFill: split ? TactilePalette.hexedBlack : null,
     );
+    if (chaotic) _paintChaoticClouds(canvas, body);
     // Inner keyline.
     final inner = RRect.fromLTRBR(6 * s, 6 * s, size.width - 6 * s, size.height - depth - 6 * s,
         Radius.circular(8 * s));
@@ -292,16 +328,60 @@ class _CardFacePainter extends CustomPainter {
             ? TactilePalette.cream.withValues(alpha: 0.18)
             : charmed
                 ? TactilePalette.cream.withValues(alpha: 0.35)
-                : xl
-                    ? TactilePalette.cream.withValues(alpha: 0.28)
-                    : TactilePalette.ink.withValues(alpha: 0.12),
+                : chaotic
+                    ? TactilePalette.cream.withValues(alpha: 0.35)
+                    : xl
+                        ? TactilePalette.cream.withValues(alpha: 0.28)
+                        : TactilePalette.ink.withValues(alpha: 0.12),
     );
+  }
+
+  /// Soft overlapping blobs: purple, dark grey, light grey, light blue.
+  void _paintChaoticClouds(Canvas canvas, RRect body) {
+    canvas.save();
+    canvas.clipRRect(body);
+    final w = body.width;
+    final h = body.height;
+    const blobs = <(double, double, double, Color)>[
+      // cx, cy, radius scale, color
+      (0.18, 0.22, 0.55, TactilePalette.chaoticPurple),
+      (0.72, 0.18, 0.48, TactilePalette.chaoticLightBlue),
+      (0.55, 0.42, 0.62, TactilePalette.chaoticDarkGrey),
+      (0.28, 0.58, 0.50, TactilePalette.chaoticLightGrey),
+      (0.78, 0.62, 0.58, TactilePalette.chaoticPurple),
+      (0.12, 0.78, 0.45, TactilePalette.chaoticLightBlue),
+      (0.48, 0.82, 0.52, TactilePalette.chaoticDarkGrey),
+      (0.88, 0.38, 0.40, TactilePalette.chaoticLightGrey),
+      (0.40, 0.28, 0.38, TactilePalette.chaoticLightBlue),
+      (0.62, 0.72, 0.44, TactilePalette.chaoticPurple),
+    ];
+    for (final (cx, cy, rScale, color) in blobs) {
+      final center = Offset(body.left + w * cx, body.top + h * cy);
+      final radius = (w < h ? w : h) * rScale;
+      final paint = Paint()
+        ..shader = RadialGradient(
+          colors: [
+            color.withValues(alpha: 0.85),
+            color.withValues(alpha: 0.35),
+            color.withValues(alpha: 0.0),
+          ],
+          stops: const [0.0, 0.55, 1.0],
+        ).createShader(Rect.fromCircle(center: center, radius: radius));
+      canvas.drawCircle(center, radius, paint);
+    }
+    canvas.restore();
   }
 
   @override
   bool shouldRepaint(_CardFacePainter old) =>
-      old.scale != scale || old.depth != depth || old.fill != fill ||
-      old.hexed != hexed || old.charmed != charmed || old.xl != xl || old.split != split;
+      old.scale != scale ||
+      old.depth != depth ||
+      old.fill != fill ||
+      old.hexed != hexed ||
+      old.charmed != charmed ||
+      old.chaotic != chaotic ||
+      old.xl != xl ||
+      old.split != split;
 }
 
 /// A locked slot in the Unlocks gallery: the plain cream slab and a lock.
@@ -611,10 +691,10 @@ class _CardBackPainter extends CustomPainter {
       return (label: '+1.5', caption: 'PLUS 1.5', color: TactilePalette.mint);
     case 'copycat':
       return (label: 'C', caption: 'COPYCAT', color: TactilePalette.sky);
-    case 'downsize':
-      return (label: '↓', caption: 'DOWNSIZE', color: TactilePalette.lavender);
-    case 'upsize':
-      return (label: '↑', caption: 'UPSIZE', color: TactilePalette.mint);
+    case 'downscale':
+      return (label: '↓', caption: 'DOWNSCALE', color: TactilePalette.lavender);
+    case 'upscale':
+      return (label: '↑', caption: 'UPSCALE', color: TactilePalette.mint);
     case '±4':
       return (label: '±4', caption: 'PLUS/MINUS', color: TactilePalette.orange);
   }
@@ -627,9 +707,9 @@ class _CardBackPainter extends CustomPainter {
   return (label: type.toUpperCase(), caption: '', color: TactilePalette.sky);
 }
 
-bool tactileUsesSizeModIcon(String type) => type == 'upsize' || type == 'downsize';
+bool tactileUsesSizeModIcon(String type) => type == 'upscale' || type == 'downscale';
 
-/// Pixel circle+chevron (no asset load) for Upsize / Downsize tiles.
+/// Pixel circle+chevron (no asset load) for Upscale / Downscale tiles.
 Widget tactileSizeModIcon({
   required String type,
   required Color color,
@@ -642,7 +722,7 @@ Widget tactileSizeModIcon({
       size: Size.square(size),
       painter: _SizeModIconPainter(
         color: color,
-        pointUp: type != 'downsize',
+        pointUp: type != 'downscale',
       ),
     ),
   );

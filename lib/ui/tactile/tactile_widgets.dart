@@ -1402,6 +1402,8 @@ class TactilePanel extends StatelessWidget {
     this.outline = 4,
     this.depth = 8,
     this.color = TactilePalette.cream,
+    this.duration,
+    this.curve = Curves.easeInOut,
   });
 
   final Widget child;
@@ -1413,29 +1415,46 @@ class TactilePanel extends StatelessWidget {
   final double depth;
   final Color color;
 
+  /// When set, the fill/layout tween through [AnimatedContainer].
+  final Duration? duration;
+  final Curve curve;
+
   @override
   Widget build(BuildContext context) {
+    final decoration = BoxDecoration(
+      color: color,
+      borderRadius: BorderRadius.circular(radius),
+      border: Border.all(color: TactilePalette.ink, width: outline),
+      boxShadow: [BoxShadow(color: TactilePalette.ink, offset: Offset(0, depth))],
+    );
+    final body = DefaultTextStyle(
+      style: const TextStyle(
+        fontFamily: GameVisuals.fontFamily,
+        color: TactilePalette.ink,
+        decoration: TextDecoration.none,
+      ),
+      child: child,
+    );
+    final box = duration == null
+        ? Container(
+            width: width,
+            constraints: maxHeight != null ? BoxConstraints(maxHeight: maxHeight!) : null,
+            padding: padding,
+            decoration: decoration,
+            child: body,
+          )
+        : AnimatedContainer(
+            duration: duration!,
+            curve: curve,
+            width: width,
+            constraints: maxHeight != null ? BoxConstraints(maxHeight: maxHeight!) : null,
+            padding: padding,
+            decoration: decoration,
+            child: body,
+          );
     return Padding(
       padding: EdgeInsets.only(bottom: depth),
-      child: Container(
-        width: width,
-        constraints: maxHeight != null ? BoxConstraints(maxHeight: maxHeight!) : null,
-        padding: padding,
-        decoration: BoxDecoration(
-          color: color,
-          borderRadius: BorderRadius.circular(radius),
-          border: Border.all(color: TactilePalette.ink, width: outline),
-          boxShadow: [BoxShadow(color: TactilePalette.ink, offset: Offset(0, depth))],
-        ),
-        child: DefaultTextStyle(
-          style: const TextStyle(
-            fontFamily: GameVisuals.fontFamily,
-            color: TactilePalette.ink,
-            decoration: TextDecoration.none,
-          ),
-          child: child,
-        ),
-      ),
+      child: box,
     );
   }
 }

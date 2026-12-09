@@ -39,6 +39,12 @@ class TactilePalette {
   /// Face of a charmed card in a Charmed trial (cream type on this).
   static const Color charmedSeafoam = Color(0xFF3FB68B);
 
+  /// Chaotic card cloudy pattern: purple / dark grey / light grey / light blue.
+  static const Color chaoticPurple = Color(0xFF6C2BD9);
+  static const Color chaoticDarkGrey = Color(0xFF2E2E36);
+  static const Color chaoticLightGrey = Color(0xFF6E6E78);
+  static const Color chaoticLightBlue = Color(0xFF8EB8D8);
+
   /// Face of an XL card (15-20): grey slab with cream type.
   static const Color xlGrey = Color(0xFF6A6478);
 

@@ -12,6 +12,8 @@ class CardWidget extends StatelessWidget {
   final String? cardBackAsset; // optional per-instance card back asset
   final bool wearEquip; // this device's equipped inversion
   final String? equippedId; // another player's equipped card, applied as-is
+  /// Paint the Chaotic trial face even when [value] has cycled away from the rank.
+  final bool forceChaotic;
 
   // Default asset used for card backs; can be changed at runtime.
   static String defaultCardBackAsset = 'assets/images/cardback.png';
@@ -25,6 +27,7 @@ class CardWidget extends StatelessWidget {
     this.cardBackAsset,
     this.wearEquip = false,
     this.equippedId,
+    this.forceChaotic = false,
   });
 
   @override
@@ -36,7 +39,13 @@ class CardWidget extends StatelessWidget {
         height: 150,
         child: isCardBack
             ? TactileCardBack(asset: cardBackAsset ?? CardWidget.defaultCardBackAsset)
-            : TactileCardFace(value: value, isJoker: isJoker, wearEquip: wearEquip, equippedId: equippedId),
+            : TactileCardFace(
+                value: value,
+                isJoker: isJoker,
+                wearEquip: wearEquip,
+                equippedId: equippedId,
+                forceChaotic: forceChaotic,
+              ),
       );
     }
 

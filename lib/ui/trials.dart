@@ -16,6 +16,10 @@ const bool kForceClimbTrialsOnly = false;
 /// exclusive Score-with mods. Flip back to false before shipping.
 const bool kForceExclusiveModTrialsOnly = false;
 
+/// TEMP testing switch: when true, [TrialSpec.roll] only returns Chaotic
+/// card trials. Flip back to false before shipping.
+const bool kForceChaoticTrialsOnly = false;
+
 /// A single Trials challenge. Every trial is played at Sharp's base clock
 /// except the challenges that replace that clock.
 enum TrialKind {
@@ -24,11 +28,9 @@ enum TrialKind {
   twoSeconds,
   fourSeconds,
   twoStocks,
-  oneStock,
   fourStocks,
   evens,
   odds,
-  modsOnly,
   plusMinusOnly,
   modifierPoint,
   finalCard,
@@ -72,6 +74,8 @@ enum TrialKind {
   descendingOdds,
   /// Player even cards drop −1/sec toward 2 on the turn clock.
   descendingEvens,
+  /// One card oscillates 0.5↔14 during the player's turn.
+  chaotic,
 }
 
 class TrialSpec {
@@ -99,8 +103,8 @@ class TrialSpec {
   /// Score-with-only mods. Never dealt in the normal pool.
   static const List<String> exclusiveModifiers = [
     'copycat',
-    'downsize',
-    'upsize',
+    'downscale',
+    'upscale',
     '±4',
   ];
 
@@ -144,7 +148,8 @@ class TrialSpec {
               kind != TrialKind.finalCard &&
               kind != TrialKind.hexed &&
               kind != TrialKind.charmed &&
-              kind != TrialKind.binary)
+              kind != TrialKind.binary &&
+              kind != TrialKind.chaotic)
             TrialSpec(kind),
         for (final modifier in modifiers) TrialSpec(TrialKind.modifierPoint, modifier: modifier),
         for (final modifier in exclusiveModifiers)
@@ -158,6 +163,7 @@ class TrialSpec {
         // Likewise 1(4) is one charmed card.
         for (final rank in uniqueCardRanks) TrialSpec(TrialKind.charmed, card: rank),
         for (final pair in binaryPairs) TrialSpec(TrialKind.binary, card: pair.$1),
+        for (final rank in uniqueCardRanks) TrialSpec(TrialKind.chaotic, card: rank),
       ];
 
   /// Picks uniformly among [allDistinct], so "Score with +3" and "Score with 7"
@@ -165,10 +171,14 @@ class TrialSpec {
   /// specific mod/card challenges (~1% each vs ~9% for a base kind).
   ///
   /// When [openingRun] is true (first trial of a new run), harsh openers —
-  /// 20s countdown, 2s timer, and 1 stock — are left out of the pool.
+  /// 20s countdown and 2s timer — are left out of the pool.
   static TrialSpec roll(Random random, {bool openingRun = false}) {
     List<TrialSpec> pool;
-    if (kForceExclusiveModTrialsOnly) {
+    if (kForceChaoticTrialsOnly) {
+      pool = [
+        for (final rank in uniqueCardRanks) TrialSpec(TrialKind.chaotic, card: rank),
+      ];
+    } else if (kForceExclusiveModTrialsOnly) {
       pool = [
         for (final modifier in exclusiveModifiers)
           TrialSpec(TrialKind.modifierPoint, modifier: modifier),
@@ -221,6 +231,8 @@ class TrialSpec {
         return (prefix: 'Finish with a ', value: '+/−', isMod: true);
       case TrialKind.binary:
         return (prefix: 'Binary ', value: binaryPairLabel(card), isMod: false);
+      case TrialKind.chaotic:
+        return (prefix: 'Chaotic ', value: hexedCardLabel(card ?? ''), isMod: false);
       default:
         return null;
     }
@@ -237,16 +249,12 @@ class TrialSpec {
         return '4 seconds';
       case TrialKind.twoStocks:
         return '2 stocks';
-      case TrialKind.oneStock:
-        return '1 stock';
       case TrialKind.fourStocks:
         return '4 stocks';
       case TrialKind.evens:
         return 'Evens only';
       case TrialKind.odds:
         return 'Odds only';
-      case TrialKind.modsOnly:
-        return 'Mods only';
       case TrialKind.plusMinusOnly:
         return '+/− only';
       case TrialKind.modifierPoint:
@@ -301,6 +309,8 @@ class TrialSpec {
         return 'Descending Odds';
       case TrialKind.descendingEvens:
         return 'Descending Evens';
+      case TrialKind.chaotic:
+        return 'Chaotic ${hexedCardLabel(card ?? '')}';
     }
   }
 }
@@ -323,10 +333,10 @@ String modifierLabel(String modifier) {
       return '−1';
     case 'copycat':
       return 'Copycat';
-    case 'downsize':
-      return 'Downsize';
-    case 'upsize':
-      return 'Upsize';
+    case 'downscale':
+      return 'Downscale';
+    case 'upscale':
+      return 'Upscale';
     case '±4':
       return '±4';
     default:
@@ -382,9 +392,7 @@ bool usesSharedTrialClock(TrialKind? kind) =>
 
 /// Harsh openers kept out of a run's first trial.
 bool isOpeningRunExcluded(TrialKind kind) =>
-    kind == TrialKind.countdown20 ||
-    kind == TrialKind.twoSeconds ||
-    kind == TrialKind.oneStock;
+    kind == TrialKind.countdown20 || kind == TrialKind.twoSeconds;
 
 /// Player prize cards at deal. Null keeps the usual three.
 int? playerStockCount(TrialKind kind) {
@@ -401,8 +409,6 @@ int? opponentStockCount(TrialKind kind) {
   switch (kind) {
     case TrialKind.twoStocks:
       return 2;
-    case TrialKind.oneStock:
-      return 1;
     case TrialKind.fourStocks:
       return 4;
     default:
@@ -421,6 +427,9 @@ int? trialModifierCount(TrialKind kind) {
       return null;
   }
 }
+
+/// Charges dealt for a Score-with-[mod] trial. Mulligan gets an extra charge.
+int scoreWithModCharges(String? modifier) => modifier == 'mulligan' ? 4 : 3;
 
 /// Modifier pool for a trial. Null keeps the usual set.
 List<String>? trialModifierPool(TrialKind kind) {
@@ -466,7 +475,7 @@ bool pm4ReachesField(double baseResult, double lastVal) =>
     reachesDoubleOrHalf(baseResult + 4, lastVal) ||
     reachesDoubleOrHalf(baseResult - 4, lastVal);
 
-/// Grey-numeral half ranks from Downsize (5.5, 6.5, …).
+/// Grey-numeral half ranks from Downscale (5.5, 6.5, …).
 bool isHalfValueRank(String value) {
   final v = double.tryParse(value);
   return v != null && v != v.roundToDouble();
@@ -495,23 +504,23 @@ double? sizeModBaseValue(String card) {
   }
 }
 
-/// Downsize target: 7–14, or unresolved ace → 7. Seven becomes 4.5.
-bool canDownsizeCard(String card) {
+/// Downscale target: 7–14, or unresolved ace → 7. Seven becomes 4.5.
+bool canDownscaleCard(String card) {
   if (card == 'a') return true;
   final v = sizeModBaseValue(card);
   return v != null && v >= 7 && v <= 14;
 }
 
-/// Upsize target: joker / 1–7, or unresolved ace → 2. Seven becomes locked 14.
-bool canUpsizeCard(String card) {
+/// Upscale target: joker / 1–7, or unresolved ace → 2. Seven becomes locked 14.
+bool canUpscaleCard(String card) {
   if (card == 'a') return true;
   if (card == 'jkr') return true;
   final v = sizeModBaseValue(card);
   return v != null && v >= 1 && v <= 7;
 }
 
-/// Transformed face after Downsize, or null if [card] is not a target.
-String? downsizeHandCard(String card) {
+/// Transformed face after Downscale, or null if [card] is not a target.
+String? downscaleHandCard(String card) {
   if (card == 'a') return '7';
   if (card == '7') return '4.5';
   final v = sizeModBaseValue(card);
@@ -519,9 +528,9 @@ String? downsizeHandCard(String card) {
   return formatClimbNumber(v / 2);
 }
 
-/// Transformed face after Upsize, or null if [card] is not a target.
-/// Upsized 7 becomes `'14'` — a fixed fourteen, not a swipable ace.
-String? upsizeHandCard(String card) {
+/// Transformed face after Upscale, or null if [card] is not a target.
+/// Upscaled 7 becomes `'14'` — a fixed fourteen, not a swipable ace.
+String? upscaleHandCard(String card) {
   if (card == 'a') return '2';
   if (card == 'jkr') return '1';
   if (card == '7') return '14';
@@ -530,11 +539,11 @@ String? upsizeHandCard(String card) {
   return climbRankFromValue((v * 2).round());
 }
 
-/// High ranks useful for Downsize (7–14 / ace). Used to bias post-point draws.
-bool isDownsizeDrawBiasCard(String card) => canDownsizeCard(card);
+/// High ranks useful for Downscale (7–14 / ace). Used to bias post-point draws.
+bool isDownscaleDrawBiasCard(String card) => canDownscaleCard(card);
 
-/// Low ranks useful for Upsize (joker / 1–7 / ace). Used to bias post-point draws.
-bool isUpsizeDrawBiasCard(String card) => canUpsizeCard(card);
+/// Low ranks useful for Upscale (joker / 1–7 / ace). Used to bias post-point draws.
+bool isUpscaleDrawBiasCard(String card) => canUpscaleCard(card);
 
 /// After the 1st or 2nd prize (3→2 or 2→1 stocks left), bias the next draw.
 bool shouldBiasSizeTrialDraw(int prizesBefore) =>
@@ -711,6 +720,39 @@ String climbFaceAt(String card, TrialKind kind, int elapsed) {
   return climbRankFromValue(value);
 }
 
+/// How often a Chaotic card advances one face during the player's turn.
+const Duration kChaoticStepDuration = Duration(milliseconds: 200);
+
+/// Chaotic oscillation faces from 0.5 up through 14.
+const List<String> kChaoticFaces = [
+  'jkr',
+  '1',
+  '2',
+  '3',
+  '4',
+  '5',
+  '6',
+  '7',
+  '8',
+  '9',
+  '10',
+  'j',
+  'q',
+  'k',
+  '14',
+];
+
+/// Triangle-wave face for a Chaotic card after [tick] 200ms steps.
+/// 0.5 → … → 14 → … → 0.5, repeating. Only advanced on the player's turn.
+String chaoticFaceAt(int tick) {
+  const faces = kChaoticFaces;
+  final span = faces.length - 1;
+  final period = span * 2;
+  final t = tick % period;
+  final index = t <= span ? t : period - t;
+  return faces[index];
+}
+
 /// Binary deck: 5 of each non-pair rank, 3 jokers (unless the pair is the
 /// joker), and 10 hybrids. Ace faces use tokens `1` / `14` and still strip `a`.
 List<String> binaryDeck(String evenFace, String oddFace, Random random) {
@@ -781,8 +823,6 @@ bool playGrantsTrialPrize(
 }) {
   if (spec == null) return true;
   switch (spec.kind) {
-    case TrialKind.modsOnly:
-      return modifier != null;
     case TrialKind.plusMinusOnly:
       return ops.contains('+') || ops.contains('-');
     case TrialKind.doublesOnly:
@@ -817,7 +857,8 @@ Set<String> get kTrialCompletionIds => {
             kind != TrialKind.finalCard &&
             kind != TrialKind.hexed &&
             kind != TrialKind.charmed &&
-            kind != TrialKind.binary)
+            kind != TrialKind.binary &&
+            kind != TrialKind.chaotic)
           kind.name,
       for (final modifier in TrialSpec.modifiers) 'point:$modifier',
       for (final modifier in TrialSpec.exclusiveModifiers) 'point:$modifier',
@@ -828,6 +869,7 @@ Set<String> get kTrialCompletionIds => {
       for (final rank in TrialSpec.uniqueCardRanks) 'hexed:$rank',
       for (final rank in TrialSpec.uniqueCardRanks) 'charmed:$rank',
       for (final pair in TrialSpec.binaryPairs) 'binary:${pair.$1}',
+      for (final rank in TrialSpec.uniqueCardRanks) 'chaotic:$rank',
     };
 
 /// Stable id for recording that [spec] has been completed. Null when [spec]
@@ -845,6 +887,8 @@ String? trialCompletionId(TrialSpec spec) {
       id = 'charmed:${spec.card}';
     case TrialKind.binary:
       id = 'binary:${spec.card}';
+    case TrialKind.chaotic:
+      id = 'chaotic:${spec.card}';
     default:
       id = spec.kind.name;
   }
@@ -903,6 +947,28 @@ bool charmedPlayDoubled(TrialSpec? spec, List<String> cards) {
 /// The card currently charmed on screen. Its face is drawn seafoam green with
 /// cream type and replaces any equipped card variant, for everyone's copy.
 class CharmedCard {
+  static String? rank;
+
+  static bool matches(String value, {bool isJoker = false}) {
+    final r = rank;
+    if (r == null) return false;
+    return InversionEquip.cardMatches('card:$r', value, isJoker: isJoker);
+  }
+}
+
+/// The oscillating card rank of a Chaotic trial, or null for any other trial.
+String? chaoticRank(TrialSpec? spec) =>
+    spec?.kind == TrialKind.chaotic ? spec!.card : null;
+
+/// True when [card] is the Chaotic trial's designated rank.
+bool isChaoticRankCard(String card, String? rank) {
+  if (rank == null) return false;
+  return InversionEquip.cardMatches('card:$rank', card, isJoker: card == 'jkr');
+}
+
+/// The card currently chaotic on screen. Cloudy purple/grey/blue face with cream
+/// type; wins over equipped variants. Hand copies keep this mark while cycling.
+class ChaoticCard {
   static String? rank;
 
   static bool matches(String value, {bool isJoker = false}) {
@@ -985,12 +1051,116 @@ bool trialObjectiveMet(TrialSpec spec, {required bool scoredWithMod, required bo
 /// Prize cards each side starts with in a Lucky Mode multiplayer game.
 const int kLuckyStocks = 4;
 
-/// Lucky Mode's pair for one game: a charmed and a hexed card rank. Picked
-/// independently from all 14 cards, so both can land on the same one.
-({String charmed, String hexed}) rollLuckyCards(Random rng) {
-  const ranks = TrialSpec.uniqueCardRanks;
-  return (
-    charmed: ranks[rng.nextInt(ranks.length)],
-    hexed: ranks[rng.nextInt(ranks.length)],
-  );
+/// Effect kinds Lucky Mode can roll. Each game picks two distinct kinds.
+enum LuckyEffectKind { charmed, hexed, chaotic, binary }
+
+/// One Lucky Mode effect: a kind plus its card (or Binary even-face).
+class LuckyEffect {
+  final LuckyEffectKind kind;
+  final String card;
+
+  const LuckyEffect(this.kind, this.card);
+
+  String get labelPrefix {
+    switch (kind) {
+      case LuckyEffectKind.charmed:
+        return 'Charmed ';
+      case LuckyEffectKind.hexed:
+        return 'Hexed ';
+      case LuckyEffectKind.chaotic:
+        return 'Chaotic ';
+      case LuckyEffectKind.binary:
+        return 'Binary ';
+    }
+  }
+
+  String get labelValue {
+    switch (kind) {
+      case LuckyEffectKind.binary:
+        return binaryPairLabel(card);
+      case LuckyEffectKind.charmed:
+      case LuckyEffectKind.hexed:
+      case LuckyEffectKind.chaotic:
+        return hexedCardLabel(card);
+    }
+  }
+
+  String get label => '$labelPrefix$labelValue';
+
+  Map<String, String> toJson() => {'kind': kind.name, 'card': card};
+
+  static LuckyEffect? fromJson(Map<dynamic, dynamic>? data) {
+    if (data == null) return null;
+    final kindName = data['kind']?.toString();
+    final card = data['card']?.toString();
+    if (kindName == null || card == null || card.isEmpty) return null;
+    for (final kind in LuckyEffectKind.values) {
+      if (kind.name == kindName) return LuckyEffect(kind, card);
+    }
+    return null;
+  }
+}
+
+LuckyEffect _rollLuckyEffect(LuckyEffectKind kind, Random rng) {
+  switch (kind) {
+    case LuckyEffectKind.binary:
+      final pair = TrialSpec.binaryPairs[rng.nextInt(TrialSpec.binaryPairs.length)];
+      return LuckyEffect(kind, pair.$1);
+    case LuckyEffectKind.charmed:
+    case LuckyEffectKind.hexed:
+    case LuckyEffectKind.chaotic:
+      final ranks = TrialSpec.uniqueCardRanks;
+      return LuckyEffect(kind, ranks[rng.nextInt(ranks.length)]);
+  }
+}
+
+/// Rolls two Lucky effects of different kinds. Card/pair targets are independent,
+/// so two effects may name the same rank. Type-first keeps Binary as common as
+/// Charmed/Hexed/Chaotic in Versus.
+List<LuckyEffect> rollLuckyEffects(Random rng) {
+  final kinds = List<LuckyEffectKind>.from(LuckyEffectKind.values)..shuffle(rng);
+  return [
+    _rollLuckyEffect(kinds[0], rng),
+    _rollLuckyEffect(kinds[1], rng),
+  ];
+}
+
+/// Firebase payload for a Lucky Mode roll.
+Map<String, dynamic> luckyEffectsToFirebase(List<LuckyEffect> effects) => {
+      'effects': [for (final e in effects) e.toJson()],
+    };
+
+/// Reads Lucky effects from Firebase. Supports the legacy `{charmed, hexed}` shape.
+List<LuckyEffect> luckyEffectsFromFirebase(Map<dynamic, dynamic>? data) {
+  if (data == null) return const [];
+  final raw = data['effects'];
+  if (raw is List) {
+    final out = <LuckyEffect>[];
+    for (final item in raw) {
+      if (item is Map) {
+        final effect = LuckyEffect.fromJson(Map<dynamic, dynamic>.from(item));
+        if (effect != null) out.add(effect);
+      }
+    }
+    return out;
+  }
+  final charmed = data['charmed']?.toString();
+  final hexed = data['hexed']?.toString();
+  if (charmed != null &&
+      charmed.isNotEmpty &&
+      hexed != null &&
+      hexed.isNotEmpty) {
+    return [
+      LuckyEffect(LuckyEffectKind.charmed, charmed),
+      LuckyEffect(LuckyEffectKind.hexed, hexed),
+    ];
+  }
+  return const [];
+}
+
+String? luckyCardOf(List<LuckyEffect> effects, LuckyEffectKind kind) {
+  for (final effect in effects) {
+    if (effect.kind == kind) return effect.card;
+  }
+  return null;
 }

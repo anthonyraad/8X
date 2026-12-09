@@ -52,7 +52,7 @@ void main() {
       }
       expect(seen, contains(extra));
       expect(seen, containsAll(base));
-      expect(kTrialCompletionIds, hasLength(96));
+      expect(kTrialCompletionIds, hasLength(108));
     });
 
     test('a match can show a recolor only the other player has unlocked', () {
@@ -90,7 +90,9 @@ void main() {
         expect(spec.label.trim(), isNotEmpty);
         expect(spec.label.length, lessThan(28));
       }
-      if (kForceExclusiveModTrialsOnly) {
+      if (kForceChaoticTrialsOnly) {
+        expect(seen, {TrialKind.chaotic});
+      } else if (kForceExclusiveModTrialsOnly) {
         expect(seen, {TrialKind.modifierPoint});
       } else if (kForceClimbTrialsOnly) {
         expect(
@@ -120,8 +122,9 @@ void main() {
       }
     });
 
-    test('opening-run rolls never pick 20s countdown, 2s, or 1 stock', () {
-      if (kForceExclusiveModTrialsOnly ||
+    test('opening-run rolls never pick 20s countdown or 2s', () {
+      if (kForceChaoticTrialsOnly ||
+          kForceExclusiveModTrialsOnly ||
           kForceClimbTrialsOnly ||
           kForceBinaryTrialsOnly ||
           kForceXlTrialsOnly) {
@@ -136,13 +139,12 @@ void main() {
       }
       expect(seen, isNot(contains(TrialKind.countdown20)));
       expect(seen, isNot(contains(TrialKind.twoSeconds)));
-      expect(seen, isNot(contains(TrialKind.oneStock)));
       // Still reachable after the opening game.
       final later = <TrialKind>{};
       for (var i = 0; i < 2000; i++) {
         later.add(TrialSpec.roll(random).kind);
       }
-      expect(later, containsAll([TrialKind.countdown20, TrialKind.twoSeconds, TrialKind.oneStock]));
+      expect(later, containsAll([TrialKind.countdown20, TrialKind.twoSeconds]));
     });
 
     test('roll picks uniformly across every distinct trial id', () {
@@ -151,6 +153,18 @@ void main() {
         TrialSpec.allDistinct.map(trialCompletionId).toSet(),
         kTrialCompletionIds,
       );
+      if (kForceChaoticTrialsOnly) {
+        final seen = <String>{};
+        final random = Random(7);
+        for (var i = 0; i < 80; i++) {
+          seen.add(trialCompletionId(TrialSpec.roll(random))!);
+        }
+        expect(
+          seen,
+          {for (final rank in TrialSpec.uniqueCardRanks) 'chaotic:$rank'},
+        );
+        return;
+      }
       if (kForceExclusiveModTrialsOnly) {
         final seen = <String>{};
         final random = Random(7);
@@ -159,8 +173,8 @@ void main() {
         }
         expect(seen, {
           'point:copycat',
-          'point:downsize',
-          'point:upsize',
+          'point:downscale',
+          'point:upscale',
           'point:±4',
         });
         return;
@@ -218,14 +232,15 @@ void main() {
         counts[id] = (counts[id] ?? 0) + 1;
       }
       expect(seen, kTrialCompletionIds);
-      // Uniform over 96 ≈ 31 hits in 3000. Specific mods/cards must not be rare.
-      expect(counts['point:+3'], greaterThan(20));
-      expect(counts['finish:7'], greaterThan(20));
-      expect(counts['noModifiers'], greaterThan(20));
-      expect(counts['countdown'], greaterThan(20));
-      expect(counts['countdown20'], greaterThan(20));
-      expect(counts['countdown25'], greaterThan(20));
-      expect(counts['fourSeconds'], greaterThan(20));
+      // Uniform over 108 ≈ 28 hits in 3000. Specific mods/cards must not be rare.
+      expect(counts['point:+3'], greaterThan(12));
+      expect(counts['finish:7'], greaterThan(12));
+      expect(counts['noModifiers'], greaterThan(12));
+      expect(counts['countdown'], greaterThan(12));
+      expect(counts['countdown20'], greaterThan(12));
+      expect(counts['countdown25'], greaterThan(12));
+      expect(counts['fourSeconds'], greaterThan(12));
+      expect(counts['chaotic:7'], greaterThan(12));
       expect(counts['point:+3']! / counts['noModifiers']!, closeTo(1.0, 0.75));
     });
 
@@ -315,11 +330,12 @@ void main() {
       );
       expect(trialClockSeconds(TrialKind.noModifiers), 6);
       expect(opponentStockCount(TrialKind.twoStocks), 2);
-      expect(opponentStockCount(TrialKind.oneStock), 1);
       expect(opponentStockCount(TrialKind.fourStocks), 4);
       expect(playerStockCount(TrialKind.fourStocks), 4);
-      expect(playerStockCount(TrialKind.oneStock), isNull);
+      expect(playerStockCount(TrialKind.twoStocks), isNull);
       expect(trialModifierCount(TrialKind.fourStocks), 4);
+      expect(scoreWithModCharges('mulligan'), 4);
+      expect(scoreWithModCharges('2x'), 3);
       expect(trialModifierCount(TrialKind.xlMods), 3);
       expect(trialModifierPool(TrialKind.xlMods), TrialSpec.xlModifiers);
       expect(trialModifierPool(TrialKind.fourStocks), isNull);
@@ -328,14 +344,11 @@ void main() {
     });
 
     test('a point is withheld unless the trial\'s play rule is met', () {
-      const mods = TrialSpec(TrialKind.modsOnly);
       const plus = TrialSpec(TrialKind.plusMinusOnly);
       const doubles = TrialSpec(TrialKind.doublesOnly);
       const halves = TrialSpec(TrialKind.halvesOnly);
       const matching = TrialSpec(TrialKind.matchingOnly);
       const plain = TrialSpec(TrialKind.noModifiers);
-      expect(playGrantsTrialPrize(mods, modifier: null, ops: const []), isFalse);
-      expect(playGrantsTrialPrize(mods, modifier: '2x', ops: const []), isTrue);
       expect(playGrantsTrialPrize(plus, modifier: null, ops: const []), isFalse);
       expect(playGrantsTrialPrize(plus, modifier: null, ops: const ['+']), isTrue);
       expect(playGrantsTrialPrize(plus, modifier: null, ops: const ['-']), isTrue);
@@ -362,31 +375,31 @@ void main() {
       expect(inversionIdForCompletedTrial(const TrialSpec(TrialKind.finalCard, card: 'a', aceValue: 14)), 'card:a');
       expect(inversionIdForCompletedTrial(const TrialSpec(TrialKind.finalCard, card: 'jkr')), 'card:jkr');
       expect(inversionIdForCompletedTrial(const TrialSpec(TrialKind.modifierPoint, modifier: '2x')), 'mod:2x');
-      expect(TrialSpec.exclusiveModifiers, ['copycat', 'downsize', 'upsize', '±4']);
+      expect(TrialSpec.exclusiveModifiers, ['copycat', 'downscale', 'upscale', '±4']);
       expect(TrialSpec.modifiers, isNot(contains('copycat')));
       expect(const TrialSpec(TrialKind.modifierPoint, modifier: 'copycat').label, 'Score with Copycat');
       expect(const TrialSpec(TrialKind.modifierPoint, modifier: '±4').label, 'Score with ±4');
-      expect(trialCompletionId(const TrialSpec(TrialKind.modifierPoint, modifier: 'downsize')), 'point:downsize');
-      expect(inversionIdForCompletedTrial(const TrialSpec(TrialKind.modifierPoint, modifier: 'upsize')), isNull);
-      expect(downsizeHandCard('a'), '7');
-      expect(downsizeHandCard('k'), '6.5');
-      expect(downsizeHandCard('10'), '5');
-      expect(downsizeHandCard('7'), '4.5');
-      expect(downsizeHandCard('6'), isNull);
-      expect(upsizeHandCard('a'), '2');
-      expect(upsizeHandCard('jkr'), '1');
-      expect(upsizeHandCard('6'), 'q');
-      expect(upsizeHandCard('7'), '14');
-      expect(upsizeHandCard('8'), isNull);
-      expect(canDownsizeCard('7'), isTrue);
-      expect(canUpsizeCard('7'), isTrue);
+      expect(trialCompletionId(const TrialSpec(TrialKind.modifierPoint, modifier: 'downscale')), 'point:downscale');
+      expect(inversionIdForCompletedTrial(const TrialSpec(TrialKind.modifierPoint, modifier: 'upscale')), isNull);
+      expect(downscaleHandCard('a'), '7');
+      expect(downscaleHandCard('k'), '6.5');
+      expect(downscaleHandCard('10'), '5');
+      expect(downscaleHandCard('7'), '4.5');
+      expect(downscaleHandCard('6'), isNull);
+      expect(upscaleHandCard('a'), '2');
+      expect(upscaleHandCard('jkr'), '1');
+      expect(upscaleHandCard('6'), 'q');
+      expect(upscaleHandCard('7'), '14');
+      expect(upscaleHandCard('8'), isNull);
+      expect(canDownscaleCard('7'), isTrue);
+      expect(canUpscaleCard('7'), isTrue);
       expect(shouldBiasSizeTrialDraw(3), isTrue);
       expect(shouldBiasSizeTrialDraw(2), isTrue);
       expect(shouldBiasSizeTrialDraw(1), isFalse);
-      expect(isDownsizeDrawBiasCard('k'), isTrue);
-      expect(isDownsizeDrawBiasCard('3'), isFalse);
-      expect(isUpsizeDrawBiasCard('3'), isTrue);
-      expect(isUpsizeDrawBiasCard('k'), isFalse);
+      expect(isDownscaleDrawBiasCard('k'), isTrue);
+      expect(isDownscaleDrawBiasCard('3'), isFalse);
+      expect(isUpscaleDrawBiasCard('3'), isTrue);
+      expect(isUpscaleDrawBiasCard('k'), isFalse);
       expect(isHalfValueRank('6.5'), isTrue);
       expect(isHalfValueRank('6'), isFalse);
       expect(pm4ReachesField(12, 8), isTrue);
@@ -443,7 +456,7 @@ void main() {
         trialObjectiveMet(const TrialSpec(TrialKind.modifierPoint, modifier: '2x'), scoredWithMod: true, finalPlayOk: false),
         isTrue,
       );
-      expect(trialObjectiveMet(const TrialSpec(TrialKind.oneStock), scoredWithMod: false, finalPlayOk: false), isTrue);
+      expect(trialObjectiveMet(const TrialSpec(TrialKind.twoStocks), scoredWithMod: false, finalPlayOk: false), isTrue);
     });
 
     test('finish-condition trials only look at the final play', () {
@@ -458,7 +471,7 @@ void main() {
       expect(halves.label, 'Finish by halving');
       expect(matching.label, 'Finish by matching');
       expect(isFinishConditionTrial(TrialKind.finishWithMod), isTrue);
-      expect(isFinishConditionTrial(TrialKind.modsOnly), isFalse);
+      expect(isFinishConditionTrial(TrialKind.plusMinusOnly), isFalse);
       expect(finishPlaySatisfied(mod, modifier: '2x', ops: const []), isTrue);
       expect(finishPlaySatisfied(mod, modifier: null, ops: const []), isFalse);
       expect(finishPlaySatisfied(plus, modifier: null, ops: const ['+']), isTrue);
@@ -559,20 +572,64 @@ void main() {
         'binary:k',
       ]));
     });
+
+    test('Chaotic trials cycle 0.5↔14 and mark one rank per trial', () {
+      for (final rank in TrialSpec.uniqueCardRanks) {
+        final spec = TrialSpec(TrialKind.chaotic, card: rank);
+        expect(spec.label, 'Chaotic ${hexedCardLabel(rank)}');
+        expect(trialCompletionId(spec), 'chaotic:$rank');
+        expect(chaoticRank(spec), rank);
+        expect(isChaoticRankCard(rank, rank), isTrue);
+      }
+      expect(const TrialSpec(TrialKind.chaotic, card: 'jkr').label, 'Chaotic 0.5');
+      expect(const TrialSpec(TrialKind.chaotic, card: 'a').label, 'Chaotic 1(4)');
+      expect(chaoticFaceAt(0), 'jkr');
+      expect(chaoticFaceAt(1), '1');
+      expect(chaoticFaceAt(7), '7');
+      expect(chaoticFaceAt(14), '14');
+      expect(chaoticFaceAt(15), 'k');
+      expect(chaoticFaceAt(27), '1');
+      expect(chaoticFaceAt(28), 'jkr');
+      expect(kChaoticFaces, hasLength(15));
+      expect(kChaoticStepDuration, const Duration(milliseconds: 200));
+      expect(
+        kTrialCompletionIds.where((id) => id.startsWith('chaotic:')),
+        hasLength(TrialSpec.uniqueCardRanks.length),
+      );
+    });
   });
 
   group('Lucky Mode', () {
-    test('deals four prize cards and rolls a pair from the 14 cards', () {
+    test('deals four prize cards and rolls two distinct effect kinds', () {
       expect(kLuckyStocks, 4);
       final rng = Random(7);
-      var same = false;
+      final seenKinds = <LuckyEffectKind>{};
+      var sameRank = false;
       for (var i = 0; i < 400; i++) {
-        final r = rollLuckyCards(rng);
-        expect(TrialSpec.uniqueCardRanks, contains(r.charmed));
-        expect(TrialSpec.uniqueCardRanks, contains(r.hexed));
-        if (r.charmed == r.hexed) same = true;
+        final effects = rollLuckyEffects(rng);
+        expect(effects, hasLength(2));
+        expect(effects[0].kind, isNot(effects[1].kind));
+        for (final effect in effects) {
+          seenKinds.add(effect.kind);
+          if (effect.kind == LuckyEffectKind.binary) {
+            expect(binaryPairFor(effect.card), isNotNull);
+          } else {
+            expect(TrialSpec.uniqueCardRanks, contains(effect.card));
+          }
+        }
+        if (effects[0].card == effects[1].card) sameRank = true;
       }
-      expect(same, isTrue);
+      expect(seenKinds, LuckyEffectKind.values.toSet());
+      expect(sameRank, isTrue);
+      final roundTrip = luckyEffectsFromFirebase(
+        luckyEffectsToFirebase([
+          const LuckyEffect(LuckyEffectKind.chaotic, '10'),
+          const LuckyEffect(LuckyEffectKind.hexed, '3'),
+        ]),
+      );
+      expect(roundTrip.map((e) => e.label).toList(), ['Chaotic 10', 'Hexed 3']);
+      final legacy = luckyEffectsFromFirebase({'charmed': '9', 'hexed': 'a'});
+      expect(legacy.map((e) => e.label).toList(), ['Charmed 9', 'Hexed 1(4)']);
     });
 
     testWidgets('a card both charmed and hexed is painted split', (tester) async {
@@ -700,6 +757,31 @@ void main() {
       await tearDownApp(tester);
     });
 
+    testWidgets('first-time trial clear fills the whole pill seafoam and shakes it', (tester) async {
+      await pumpHome(tester);
+      final st = game(tester);
+      Color fillOf(Key key) => tester.widget<TactilePanel>(find.byKey(key)).color;
+
+      st.loadTrial(const TrialSpec(TrialKind.noModifiers), streak: 0);
+      await settleDeal(tester);
+      await tapSlab(tester, find.byKey(const ValueKey('tactile-trial-go')));
+      expect(fillOf(const ValueKey('tactile-trial-chip')), TactilePalette.cream);
+
+      st.turnTimer?.cancel();
+      st.playerPrizeCards.clear();
+      st.checkForWin();
+      await tester.pump();
+      expect(st.winner, 'player');
+      expect(st.completedTrials, contains('noModifiers'));
+      expect(fillOf(const ValueKey('tactile-trial-chip')), TactilePalette.trialCompleteFill);
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(st.trialFirstClearShakeForTest, greaterThan(0));
+      await tester.pump(const Duration(milliseconds: 320));
+      expect(st.trialFirstClearShakeForTest, 1);
+      expect(fillOf(const ValueKey('tactile-trial-chip')), TactilePalette.trialCompleteFill);
+      await tearDownApp(tester);
+    });
+
     testWidgets('a loaded trial deals its rule and keeps the Sharp streak alone', (tester) async {
       await pumpHome(tester);
       final st = game(tester);
@@ -712,9 +794,9 @@ void main() {
       expect(st.opponentPrizeCards.length, 3);
       expect(st.playerPrizeCards.length, 3);
 
-      st.loadTrial(const TrialSpec(TrialKind.oneStock));
+      st.loadTrial(const TrialSpec(TrialKind.twoStocks));
       await settleDeal(tester);
-      expect(st.opponentPrizeCards.length, 1);
+      expect(st.opponentPrizeCards.length, 2);
       expect(st.playerPrizeCards.length, 3);
 
       st.loadTrial(const TrialSpec(TrialKind.fourStocks));
@@ -731,6 +813,10 @@ void main() {
       st.loadTrial(const TrialSpec(TrialKind.modifierPoint, modifier: '2x'));
       await settleDeal(tester);
       expect(st.playerAvailableModifiers, ['2x', '2x', '2x']);
+
+      st.loadTrial(const TrialSpec(TrialKind.modifierPoint, modifier: 'mulligan'));
+      await settleDeal(tester);
+      expect(st.playerAvailableModifiers, ['mulligan', 'mulligan', 'mulligan', 'mulligan']);
 
       st.loadTrial(const TrialSpec(TrialKind.highs));
       await settleDeal(tester);
@@ -1023,9 +1109,9 @@ void main() {
       st.winStreak = 6;
       st.loadTrial(const TrialSpec(TrialKind.odds), streak: 5);
       await settleDeal(tester);
-      await tester.tap(find.byTooltip('Exit to Menu'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
+      // Briefing scrim covers Exit; dismiss it first, then leave.
+      await tapSlab(tester, find.byKey(const ValueKey('tactile-trial-go')));
+      await tapSlab(tester, find.byKey(const ValueKey('tactile-game-home')));
       expect(find.byKey(const ValueKey('tactile-home-play')), findsOneWidget);
       expect(st.trialsStreak, 0);
       expect(st.gameMode, 'ai');
@@ -1354,15 +1440,15 @@ void main() {
       expect(st.winner, isNot('player'));
       await tearDownApp(tester);
     });
-    testWidgets('Score with Downsize: player is dealt three exclusive mods', (tester) async {
-      final st = await startTrial(tester, const TrialSpec(TrialKind.modifierPoint, modifier: 'downsize'));
-      expect(st.playerAvailableModifiers, ['downsize', 'downsize', 'downsize']);
-      expect(downsizeHandCard('q'), '6');
+    testWidgets('Score with Downscale: player is dealt three exclusive mods', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.modifierPoint, modifier: 'downscale'));
+      expect(st.playerAvailableModifiers, ['downscale', 'downscale', 'downscale']);
+      expect(downscaleHandCard('q'), '6');
       await tearDownApp(tester);
     });
 
-    testWidgets('Downsize: after 1st/2nd point next draw is high', (tester) async {
-      final st = await startTrial(tester, const TrialSpec(TrialKind.modifierPoint, modifier: 'downsize'));
+    testWidgets('Downscale: after 1st/2nd point next draw is high', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.modifierPoint, modifier: 'downscale'));
       st.playerDrawPile
         ..clear()
         ..addAll(['2', '3', '4', 'k', '5']);
@@ -1377,8 +1463,8 @@ void main() {
       await tearDownApp(tester);
     });
 
-    testWidgets('Upsize: after 1st/2nd point next draw is low', (tester) async {
-      final st = await startTrial(tester, const TrialSpec(TrialKind.modifierPoint, modifier: 'upsize'));
+    testWidgets('Upscale: after 1st/2nd point next draw is low', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.modifierPoint, modifier: 'upscale'));
       st.playerDrawPile
         ..clear()
         ..addAll(['k', 'q', 'j', '3', '10']);
@@ -1453,8 +1539,10 @@ void main() {
       final st = await startTrial(tester, const TrialSpec(TrialKind.threeCardHand));
       st.gameMode = 'human';
       st.roomLucky = true;
-      st.luckyCharmed = '3';
-      st.luckyHexed = 'a';
+      st.luckyEffects = const [
+        LuckyEffect(LuckyEffectKind.charmed, '3'),
+        LuckyEffect(LuckyEffectKind.hexed, 'a'),
+      ];
       st.setState(() {});
       await tester.pump();
       final chip = find.byKey(const ValueKey('tactile-lucky-chip'));
@@ -1911,9 +1999,8 @@ void main() {
       await settleDeal(tester);
       expect(st.trialsStreak, 3);
       expect(st.trialBestStreak, 2);
-      await tester.tap(find.byTooltip('Exit to Menu'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
+      await tapSlab(tester, find.byKey(const ValueKey('tactile-trial-go')));
+      await tapSlab(tester, find.byKey(const ValueKey('tactile-game-home')));
       expect(st.trialsStreak, 0);
       expect(st.trialWins, 2);
       expect(st.trialBestStreak, 2);

@@ -63,9 +63,13 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   /// The room being played is in Lucky Mode (decided by whoever created it).
   bool roomLucky = false;
 
-  /// Lucky Mode's charmed and hexed card ranks for the current game.
-  String? luckyCharmed;
-  String? luckyHexed;
+  /// Lucky Mode's two effects for the current game (distinct kinds).
+  List<LuckyEffect> luckyEffects = const [];
+
+  String? get luckyCharmed => luckyCardOf(luckyEffects, LuckyEffectKind.charmed);
+  String? get luckyHexed => luckyCardOf(luckyEffects, LuckyEffectKind.hexed);
+  String? get luckyChaotic => luckyCardOf(luckyEffects, LuckyEffectKind.chaotic);
+  String? get luckyBinary => luckyCardOf(luckyEffects, LuckyEffectKind.binary);
 
   /// Tag appended to the next move sent to Firebase ("Hexed!" or "Charmed!").
   String? _luckyTag;
@@ -88,6 +92,11 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   String? get _activeCharmedRank => gameMode == 'trials'
       ? charmedRank(_trial)
       : (gameMode == 'human' && roomLucky ? luckyCharmed : null);
+
+  /// The oscillating card right now: Chaotic trial, or Lucky Mode's chaotic.
+  String? get _activeChaoticRank => gameMode == 'trials'
+      ? chaoticRank(_trial)
+      : (gameMode == 'human' && roomLucky ? luckyChaotic : null);
   String unlocksTab = 'cardbacks';
   Set<String> unlockedInversions = {};
   String? equippedCard;
@@ -102,6 +111,9 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   bool _trialEquipPending = false;
   /// Latched when [loadTrial] runs: this run started a previously completed trial.
   bool _trialWasCompleted = false;
+  /// First-clear Victory: pill snaps to seafoam and gets a tiny shake.
+  bool _trialFirstClearFill = false;
+  late final AnimationController _trialFirstClearShakeController;
   bool get _againstAi => gameMode == 'ai' || gameMode == 'trials';
   bool showRoomSelection = false;
   bool showCreateRoom = false;
@@ -255,6 +267,9 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   int _binaryFaceSeconds = 8;
   /// Player-turn clock length when the turn started (climb offset baseline).
   int _playerTurnStartSeconds = 8;
+  /// Chaotic trial: advances one face every 200ms during the player's turn.
+  Timer? _chaoticTimer;
+  int _chaoticTick = 0;
   int currentHandSize = 2;
   Map<String, int> playedCardCounts = {}; // Track all cards played
   List<String> gameHistory = []; // Complete sequence of plays
@@ -312,7 +327,7 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
     'rewind'
   ];
 
-  // Arcade-only modifiers (includes +5 and +1.5)
+  // Arcade pool: regular mods plus +5/+1.5 and the exclusive Score-with mods.
   static const List<String> arcadeModifiers = [
     'mulligan',
     '2x',
@@ -325,7 +340,11 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
     '+11',
     'draw1',
     '-0.5',
-    'rewind'
+    'rewind',
+    'copycat',
+    'downscale',
+    'upscale',
+    '±4',
   ];
 
   String? appliedModifier;
@@ -369,8 +388,8 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
       'rewind': 'rewind',
       'mulligan': 'mulligan',
       'copycat': 'copycat',
-      'downsize': 'downsize',
-      'upsize': 'upsize',
+      'downscale': 'downscale',
+      'upscale': 'upscale',
       '±4': 'plusMinusFour',
     };
 
@@ -2051,9 +2070,19 @@ void _checkAndUpdateHighScore() {
       final DatabaseReference roomRef =
           FirebaseDatabase.instance.ref('rooms/$roomCode');
 
-      // Create and distribute decks
-      fullDeck = _createFullDeck();
-      fullDeck.shuffle(Random());
+      // Lucky Mode: roll two effects first so Binary can reshape the deck.
+      final lucky = roomLucky ? rollLuckyEffects(Random()) : const <LuckyEffect>[];
+      final luckyBinaryEven = luckyCardOf(lucky, LuckyEffectKind.binary);
+      final luckyBinaryPair =
+          luckyBinaryEven == null ? null : binaryPairFor(luckyBinaryEven);
+
+      // Create and distribute decks (Binary Lucky uses hybrid deck).
+      if (luckyBinaryPair != null) {
+        fullDeck = binaryDeck(luckyBinaryPair.$1, luckyBinaryPair.$2, Random());
+      } else {
+        fullDeck = _createFullDeck();
+        fullDeck.shuffle(Random());
+      }
 
       final playerDeck = List<String>.from(fullDeck.sublist(0, 34));
       final opponentDeck = List<String>.from(fullDeck.sublist(34, 68));
@@ -2125,13 +2154,13 @@ void _checkAndUpdateHighScore() {
       final playmatAsset = nextPlaymat.backgrounds[nextPlaymat.index];
       if (mounted) setState(() => _applySharedPlaymat(playmatAsset));
 
-      // Lucky Mode deals 4 prize cards a side and rolls a charmed and a hexed card.
+      // Lucky Mode deals 4 prize cards a side.
       final stocks = roomLucky ? kLuckyStocks : 3;
-      final lucky = roomLucky ? rollLuckyCards(Random()) : null;
+      if (mounted) setState(() => luckyEffects = lucky);
 
       // Initialize complete game state with modifier assignments
       final updates = {
-        'lucky': lucky == null ? null : {'charmed': lucky.charmed, 'hexed': lucky.hexed},
+        'lucky': lucky.isEmpty ? null : luckyEffectsToFirebase(lucky),
         'playmat': playmatAsset,
         'gameState': 'playing',
         'turn': gameFirstPlayer,
@@ -2237,11 +2266,11 @@ void _checkAndUpdateHighScore() {
           : null;
       final players = data['players'] as Map<dynamic, dynamic>? ?? {};
 
-      // Lucky Mode: the room's charmed and hexed cards for this game.
+      // Lucky Mode: the room's two effects for this game.
       roomLucky = data['luckyMode'] == true;
       final luckyData = data['lucky'] as Map<dynamic, dynamic>?;
-      luckyCharmed = !roomLucky ? null : luckyData == null ? null : luckyData['charmed']?.toString();
-      luckyHexed = !roomLucky ? null : luckyData == null ? null : luckyData['hexed']?.toString();
+      luckyEffects =
+          !roomLucky ? const [] : luckyEffectsFromFirebase(luckyData);
 
       // CRITICAL FIX: Read modifier assignments from Firebase
       final modifierAssignments =
@@ -2793,6 +2822,7 @@ void _checkAndUpdateHighScore() {
             message = "Opponent's turn!";
             turnTimer?.cancel();
             _openingDealGate?.cancel();
+            _syncChaoticTimer();
             clearSelections();
             activePlayerModifier = null; // Clears any selected modifiers
             showModifierSelection = false;
@@ -3671,8 +3701,11 @@ void _checkAndUpdateHighScore() {
   @visibleForTesting
   void loadTrial(TrialSpec spec, {int? streak, bool rotateBackground = false}) {
     turnTimer?.cancel();
+    _stopChaoticTimer();
     _openingDealGate?.cancel();
     _openingDealGate = null;
+    _trialFirstClearShakeController.stop();
+    _trialFirstClearShakeController.value = 0;
     final wasCompleted = completedTrials.contains(trialCompletionId(spec) ?? '');
     setState(() {
       if (streak != null) trialsStreak = streak;
@@ -3684,6 +3717,7 @@ void _checkAndUpdateHighScore() {
       _trialModRemaining = 0;
       _trialEquipPending = false;
       _trialWasCompleted = wasCompleted;
+      _trialFirstClearFill = false;
       _trialsBriefing = true;
       aiDifficulty = 3;
       gameMode = 'trials';
@@ -3707,6 +3741,7 @@ void _checkAndUpdateHighScore() {
     if (!_trialsBriefing) return;
     setState(() => _trialsBriefing = false);
     if (isPlayerTurn && !gameOver) startTimer();
+    _syncChaoticTimer();
   }
 
   void _applyTrialSetup() {
@@ -3745,9 +3780,10 @@ void _checkAndUpdateHighScore() {
       playerModifiers = {};
     } else if (spec.kind == TrialKind.modifierPoint && spec.modifier != null) {
       final modifier = spec.modifier!;
-      playerAvailableModifiers = [modifier, modifier, modifier];
+      final charges = scoreWithModCharges(modifier);
+      playerAvailableModifiers = List<String>.filled(charges, modifier);
       playerModifiers = {modifier: false};
-      _trialModRemaining = 3;
+      _trialModRemaining = charges;
     }
     if (spec.kind == TrialKind.evens || spec.kind == TrialKind.odds) {
       playerDeck = parityDeck(evens: spec.kind == TrialKind.evens, random: Random());
@@ -3944,7 +3980,7 @@ void _checkAndUpdateHighScore() {
     if (playerHand.length > playerMaxHandSize) playerMaxHandSize = playerHand.length;
   }
 
-  /// After 1st/2nd Downsize point, next draw is high; after Upsize, next draw is low.
+  /// After 1st/2nd Downscale point, next draw is high; after Upscale, next draw is low.
   /// Only reorders an existing matching card — never invents one.
   void _biasSizeTrialNextDraw(int prizesBefore) {
     final spec = _trial;
@@ -3953,10 +3989,10 @@ void _checkAndUpdateHighScore() {
     if (!shouldBiasSizeTrialDraw(prizesBefore)) return;
 
     final bool Function(String) want;
-    if (spec.modifier == 'downsize') {
-      want = isDownsizeDrawBiasCard;
-    } else if (spec.modifier == 'upsize') {
-      want = isUpsizeDrawBiasCard;
+    if (spec.modifier == 'downscale') {
+      want = isDownscaleDrawBiasCard;
+    } else if (spec.modifier == 'upscale') {
+      want = isUpscaleDrawBiasCard;
     } else {
       return;
     }
@@ -4000,11 +4036,13 @@ void _checkAndUpdateHighScore() {
       activityLogColor = forPlayer ? Colors.redAccent : Colors.greenAccent;
     }
     // Same cue as a normal point, but not on the final prize card (the win/loss
-    // sound covers that).
+    // sound covers that). Keep playerValidPlaysCount in step so 4-stock games
+    // still go winplay → winplay2 → … → gamewin.
     if (forPlayer) {
       if (opponentPrizeCards.isNotEmpty) playOpponentPrizeCardSound();
-    } else {
-      if (playerPrizeCards.isNotEmpty) playPrizeCardSound();
+    } else if (playerPrizeCards.isNotEmpty) {
+      playerValidPlaysCount++;
+      playPrizeCardSound();
     }
     setState(() {
       if (forPlayer) {
@@ -4366,9 +4404,16 @@ void _checkAndUpdateHighScore() {
     );
   }
 
-  /// Lucky Mode's top-right chip: "Charmed 3" over "Hexed 7", card values deep purple.
+  /// Lucky Mode's top-right chip: two effect lines, card values deep purple.
   Widget _buildLuckyChip() {
     const valueStyle = TextStyle(color: Colors.deepPurple);
+    final spans = <InlineSpan>[];
+    for (var i = 0; i < luckyEffects.length; i++) {
+      if (i > 0) spans.add(const TextSpan(text: '\n'));
+      final effect = luckyEffects[i];
+      spans.add(TextSpan(text: effect.labelPrefix));
+      spans.add(TextSpan(text: effect.labelValue, style: valueStyle));
+    }
     return TactilePanel(
       key: const ValueKey('tactile-lucky-chip'),
       radius: 16,
@@ -4379,12 +4424,7 @@ void _checkAndUpdateHighScore() {
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 210),
         child: Text.rich(
-          TextSpan(children: [
-            const TextSpan(text: 'Charmed '),
-            TextSpan(text: hexedCardLabel(luckyCharmed ?? ''), style: valueStyle),
-            const TextSpan(text: '\nHexed '),
-            TextSpan(text: hexedCardLabel(luckyHexed ?? ''), style: valueStyle),
-          ]),
+          TextSpan(children: spans),
           textAlign: TextAlign.center,
           style: const TextStyle(
             fontFamily: GameVisuals.fontFamily,
@@ -4453,14 +4493,30 @@ void _checkAndUpdateHighScore() {
     });
   }
 
+  /// Seafoam when already cleared, or after a first-clear Victory fill.
+  bool get _trialChipShowsComplete => _trialWasCompleted || _trialFirstClearFill;
+
+  @visibleForTesting
+  double get trialFirstClearShakeForTest => _trialFirstClearShakeController.value;
+
+  void _playTrialFirstClearCelebration() {
+    if (_trialWasCompleted || _trialFirstClearFill) return;
+    setState(() => _trialFirstClearFill = true);
+    _trialFirstClearShakeController.forward(from: 0);
+  }
+
   Widget _buildTrialChip() {
-    final label = _trial?.label ?? '';
-    return TactilePanel(
+    final chip = TactilePanel(
       key: const ValueKey('tactile-trial-chip'),
       radius: 16,
       depth: 5,
       outline: 3,
-      color: _trialWasCompleted ? TactilePalette.trialCompleteFill : TactilePalette.cream,
+      color: _trialChipShowsComplete
+          ? TactilePalette.trialCompleteFill
+          : TactilePalette.cream,
+      // First clear: whole pill snaps to seafoam quickly.
+      duration: _trialWasCompleted ? null : const Duration(milliseconds: 140),
+      curve: Curves.easeOut,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 148),
@@ -4476,6 +4532,17 @@ void _checkAndUpdateHighScore() {
           ),
         ),
       ),
+    );
+    return AnimatedBuilder(
+      animation: _trialFirstClearShakeController,
+      builder: (context, child) {
+        final t = _trialFirstClearShakeController.value;
+        // A few soft wiggles that die out — ~1.2px peak.
+        final damp = (1.0 - t).clamp(0.0, 1.0);
+        final shakeX = t > 0 && t < 1 ? sin(t * pi * 5) * 1.2 * damp : 0.0;
+        return Transform.translate(offset: Offset(shakeX, 0), child: child);
+      },
+      child: chip,
     );
   }
 
@@ -4514,8 +4581,7 @@ void _checkAndUpdateHighScore() {
       playerEquippedCards = {};
       playerNames = {};
       roomLucky = false;
-      luckyCharmed = null;
-      luckyHexed = null;
+      luckyEffects = const [];
       _luckyTag = null;
       _pendingOpponentPrizePenalty = 0;
       _luckyAckedLogLength = -1;
@@ -4618,6 +4684,12 @@ void _checkAndUpdateHighScore() {
     opponentPrizeCards = [];
     processedTimeoutPenalties = <String>{};
     
+    // First-clear trial chip: subtle horizontal shake while the pill fills.
+    _trialFirstClearShakeController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 320),
+    );
+
     // Initialize floating text animation controller
     _floatingTextController = AnimationController(
       duration: const Duration(milliseconds: 750),
@@ -4744,6 +4816,7 @@ void _checkAndUpdateHighScore() {
     _floatingTextController.dispose();
     _scoreShakeController.dispose();
     _mulliganShakeController.dispose();
+    _trialFirstClearShakeController.dispose();
     turnTimer?.cancel();
     _openingDealGate?.cancel();
     gameSubscription?.cancel();
@@ -4758,6 +4831,8 @@ void _checkAndUpdateHighScore() {
     if (InversionEquip.mod == equippedMod) InversionEquip.mod = null;
     HexedCard.rank = null;
     CharmedCard.rank = null;
+    ChaoticCard.rank = null;
+    _stopChaoticTimer();
     super.dispose();
   }
 
@@ -5162,37 +5237,37 @@ Widget buildHighScore({required bool isMobile}) {
     playModifierSound();
   }
 
-  void _useDownsizeModifier() {
-    if (!_hasModifierCharge('downsize') || !isPlayerTurn || gameOver) return;
-    if (!playerHand.any(canDownsizeCard)) return;
+  void _useDownscaleModifier() {
+    if (!_hasModifierCharge('downscale') || !isPlayerTurn || gameOver) return;
+    if (!playerHand.any(canDownscaleCard)) return;
 
     HapticFeedback.lightImpact();
     setState(() {
-      _markModifierUsed('downsize');
+      _markModifierUsed('downscale');
       for (var i = 0; i < playerHand.length; i++) {
-        final next = downsizeHandCard(playerHand[i]);
+        final next = downscaleHandCard(playerHand[i]);
         if (next != null) playerHand[i] = next;
       }
       _aceValueFromHandSwipe.clear();
-      activityLog.add('Downsized high cards');
+      activityLog.add('Downscaled high cards');
       activityLogColor = Colors.blueAccent;
     });
     playModifierSound();
   }
 
-  void _useUpsizeModifier() {
-    if (!_hasModifierCharge('upsize') || !isPlayerTurn || gameOver) return;
-    if (!playerHand.any(canUpsizeCard)) return;
+  void _useUpscaleModifier() {
+    if (!_hasModifierCharge('upscale') || !isPlayerTurn || gameOver) return;
+    if (!playerHand.any(canUpscaleCard)) return;
 
     HapticFeedback.lightImpact();
     setState(() {
-      _markModifierUsed('upsize');
+      _markModifierUsed('upscale');
       for (var i = 0; i < playerHand.length; i++) {
-        final next = upsizeHandCard(playerHand[i]);
+        final next = upscaleHandCard(playerHand[i]);
         if (next != null) playerHand[i] = next;
       }
       _aceValueFromHandSwipe.clear();
-      activityLog.add('Upsized low cards');
+      activityLog.add('Upscaled low cards');
       activityLogColor = Colors.blueAccent;
     });
     playModifierSound();
@@ -5325,10 +5400,10 @@ Widget buildHighScore({required bool isMobile}) {
       useMulliganModifier();
     } else if (modifierType == 'copycat') {
       _useCopycatModifier();
-    } else if (modifierType == 'downsize') {
-      _useDownsizeModifier();
-    } else if (modifierType == 'upsize') {
-      _useUpsizeModifier();
+    } else if (modifierType == 'downscale') {
+      _useDownscaleModifier();
+    } else if (modifierType == 'upscale') {
+      _useUpscaleModifier();
     } else if (isValueModifier(modifierType)) {
       _selectValueModifier(modifierType);
     } else if (modifierType == 'draw1') {
@@ -5361,7 +5436,7 @@ void _handleSwipeUpModifier(String modifierType) async {
   }
 
   // Handle instant-use modifiers (mulligan, draw1, rewind, copycat, size)
-  if (['mulligan', 'draw1', 'rewind', 'copycat', 'downsize', 'upsize']
+  if (['mulligan', 'draw1', 'rewind', 'copycat', 'downscale', 'upscale']
       .contains(modifierType)) {
     _useModifier(modifierType);
     return;
@@ -6487,6 +6562,7 @@ void _handleSwipeUpModifier(String modifierType) async {
   String _resolveHandCardForPlay(String card) {
     if (isBinaryCard(card)) return _binaryResolvedFace(card);
     if (_climbAppliesTo(card)) return _climbResolvedFace(card);
+    if (_chaoticAppliesTo(card)) return _chaoticResolvedFace(card);
     return card;
   }
 
@@ -6503,6 +6579,45 @@ void _handleSwipeUpModifier(String modifierType) async {
         ? (_playerTurnStartSeconds - timerSeconds).clamp(0, _playerTurnStartSeconds)
         : 0;
     return climbFaceAt(card, kind, elapsed);
+  }
+
+  bool _chaoticAppliesTo(String card) =>
+      isChaoticRankCard(card, _activeChaoticRank);
+
+  /// Printed face off-turn; cycling face while the player acts.
+  String _chaoticResolvedFace(String card) {
+    if (!isPlayerTurn) return card;
+    return chaoticFaceAt(_chaoticTick);
+  }
+
+  void _stopChaoticTimer() {
+    _chaoticTimer?.cancel();
+    _chaoticTimer = null;
+  }
+
+  /// Run the 200ms Chaotic oscillator only during the player's turn.
+  void _syncChaoticTimer() {
+    final chaoticActive = _activeChaoticRank != null &&
+        (gameMode == 'trials' || (gameMode == 'human' && roomLucky));
+    final active = chaoticActive &&
+        isPlayerTurn &&
+        !gameOver &&
+        !showInitialOverlay &&
+        !_trialsBriefing;
+    if (!active) {
+      _stopChaoticTimer();
+      return;
+    }
+    if (_chaoticTimer != null) return;
+    _chaoticTick = 0;
+    _chaoticTimer = Timer.periodic(kChaoticStepDuration, (_) {
+      if (!mounted) return;
+      if (!isPlayerTurn || gameOver || showInitialOverlay || _trialsBriefing) {
+        _stopChaoticTimer();
+        return;
+      }
+      setState(() => _chaoticTick++);
+    });
   }
 
   /// Concrete readings the AI may play for [card]. Binary hybrids offer both
@@ -6826,6 +6941,7 @@ void _handleSwipeUpModifier(String modifierType) async {
       _unlockTrialCardbacks();
       _saveTrialWins(trialWins);
       _saveTrialBestStreak(trialBestStreak);
+      if (!_trialWasCompleted) _playTrialFirstClearCelebration();
     }
     _savePlaymatProgress();
     _unlockPlaymatsIfNeeded();
@@ -6940,11 +7056,15 @@ void _handleSwipeUpModifier(String modifierType) async {
     }
   }
 
+  /// Mid-game point cue: winplay on the first earned point, winplay2 on every
+  /// later non-final point (including the 3rd point in 4-stock / Lucky games).
+  /// The last prize uses [playGameWinSound] instead.
   Future<void> playPrizeCardSound() async {
     try {
       await _audioPlayer.stop();
-      // Play winplay2.mp3 on second valid play, otherwise play winplay.mp3
-      String soundFile = playerValidPlaysCount == 2 ? 'sounds/winplay2.mp3' : 'sounds/winplay.mp3';
+      final soundFile = playerValidPlaysCount >= 2
+          ? 'sounds/winplay2.mp3'
+          : 'sounds/winplay.mp3';
       await _playScaled(_audioPlayer, soundFile, _resultSoundGain);
     } catch (e) {
     }
@@ -6998,16 +7118,18 @@ Future<void> playOpponentPrizeCardSound() async {
     }
   }
 
-  /// During tutorial: play winplay (1st prize), winplay2 (2nd), or gamewin (final).
+  /// During tutorial: winplay (1st), winplay2 (any later non-final), gamewin (last).
   Future<void> _playTutorialPrizeSound(int prizeCountBeforeRemoval) async {
     try {
       if (prizeCountBeforeRemoval == 1) {
         await _playScaled(_gameOverAudioPlayer, 'sounds/gamewin.mp3', _resultSoundGain);
       } else {
         await _audioPlayer.stop();
-        String path = prizeCountBeforeRemoval == 2
-            ? 'sounds/winplay2.mp3'
-            : 'sounds/winplay.mp3';
+        // First point is when still at full stocks (3 in the tutorial); after that
+        // every non-final point uses winplay2 — same rule as 4-stock modes.
+        final path = prizeCountBeforeRemoval >= 3
+            ? 'sounds/winplay.mp3'
+            : 'sounds/winplay2.mp3';
         await _playScaled(_audioPlayer, path, _resultSoundGain);
       }
     } catch (e) {}
@@ -7161,6 +7283,7 @@ Future<void> playOpponentPrizeCardSound() async {
         _playerTurnStartSeconds = timerSeconds;
       }
       setState(() {});
+      _syncChaoticTimer();
 
       turnTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
         if (!mounted) return;
@@ -7191,6 +7314,7 @@ Future<void> playOpponentPrizeCardSound() async {
       _playerTurnStartSeconds = timerSeconds;
     }
     setState(() {});
+    _syncChaoticTimer();
 
     turnTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!mounted) return;
@@ -7439,6 +7563,7 @@ Future<void> playOpponentPrizeCardSound() async {
   String _handCardFace(String card, int index) {
     if (isBinaryCard(card)) return _binaryResolvedFace(card);
     if (_climbAppliesTo(card)) return _climbResolvedFace(card);
+    if (_chaoticAppliesTo(card)) return _chaoticResolvedFace(card);
     if (card != 'a') return card;
     final locked = _trialLockedAce;
     if (locked != null) return '$locked';
@@ -8773,10 +8898,10 @@ void _instantPlayCard(int index) async {
     switch (modifier) {
       case 'copycat':
         return field.isNotEmpty && !_copycatUsedThisTurn && playerHand.length < 3;
-      case 'downsize':
-        return playerHand.any(canDownsizeCard);
-      case 'upsize':
-        return playerHand.any(canUpsizeCard);
+      case 'downscale':
+        return playerHand.any(canDownscaleCard);
+      case 'upscale':
+        return playerHand.any(canUpscaleCard);
       default:
         return true;
     }
@@ -8901,9 +9026,9 @@ void _instantPlayCard(int index) async {
         return 'R';
       case 'copycat':
         return 'C';
-      case 'downsize':
+      case 'downscale':
         return '↓';
-      case 'upsize':
+      case 'upscale':
         return '↑';
       case '±4':
         return '±4';
@@ -8941,9 +9066,9 @@ void _instantPlayCard(int index) async {
         return 'Undo Last Field Card';
       case 'copycat':
         return 'Copy Field Card to Hand';
-      case 'downsize':
+      case 'downscale':
         return 'Halve High Cards in Hand';
-      case 'upsize':
+      case 'upscale':
         return 'Double Low Cards in Hand';
       case '±4':
         return 'Result ±4 (Double/Half)';
@@ -8984,9 +9109,9 @@ void _instantPlayCard(int index) async {
         return 'assets/images/+11mod.png';
       case '2x':
         return 'assets/images/2xmod.png';
-      case 'upsize':
+      case 'upscale':
         return 'assets/images/upsizemod_icon.png';
-      case 'downsize':
+      case 'downscale':
         return 'assets/images/downsizemod_icon.png';
       default:
         if (modifier.startsWith('+')) return 'assets/images/+11mod.png';
@@ -9237,11 +9362,14 @@ void _instantPlayCard(int index) async {
             child: TactileBinaryShake(
               face: _handCardFace(cardValue, handIndex),
               enabled: isPlayerTurn &&
-                  (isBinaryCard(cardValue) || _climbAppliesTo(cardValue)),
+                  (isBinaryCard(cardValue) ||
+                      _climbAppliesTo(cardValue) ||
+                      _chaoticAppliesTo(cardValue)),
               child: CardWidget(
                 value: _handCardFace(cardValue, handIndex),
                 isJoker: _handCardFace(cardValue, handIndex) == 'jkr',
                 wearEquip: true,
+                forceChaotic: _chaoticAppliesTo(cardValue),
               ),
             ),
           ),
@@ -10367,6 +10495,7 @@ Widget build(BuildContext context) {
   _closeNewRunDialogIfGameOver();
   HexedCard.rank = showInitialOverlay ? null : _activeHexedRank;
   CharmedCard.rank = showInitialOverlay ? null : _activeCharmedRank;
+  ChaoticCard.rank = showInitialOverlay ? null : _activeChaoticRank;
   final screenSize = MediaQuery.of(context).size;
   final screenWidth = screenSize.width;
   final screenHeight = screenSize.height;
@@ -11026,7 +11155,9 @@ Widget build(BuildContext context) {
                   child: TactileBinaryShake(
                     face: _handCardFace(cardValue, index),
                     enabled: isPlayerTurn &&
-                        (isBinaryCard(cardValue) || _climbAppliesTo(cardValue)),
+                        (isBinaryCard(cardValue) ||
+                            _climbAppliesTo(cardValue) ||
+                            _chaoticAppliesTo(cardValue)),
                     child: AnimatedSwitcher(
                       duration: const Duration(milliseconds: 180),
                       switchInCurve: Curves.easeOut,
@@ -11044,6 +11175,7 @@ Widget build(BuildContext context) {
                         value: _handCardFace(cardValue, index),
                         isJoker: _handCardFace(cardValue, index) == 'jkr',
                         wearEquip: true,
+                        forceChaotic: _chaoticAppliesTo(cardValue),
                       ),
                     ),
                   ),
@@ -11557,8 +11689,7 @@ Widget build(BuildContext context) {
             if (GameVisuals.isTactile &&
                 gameMode == 'human' &&
                 roomLucky &&
-                luckyCharmed != null &&
-                luckyHexed != null &&
+                luckyEffects.length == 2 &&
                 !showInitialOverlay)
               Positioned(
                 top: isMobile ? 18 : 28,
@@ -12651,9 +12782,9 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
         return 'assets/images/+11mod.png';
       case '2x':
         return 'assets/images/2xmod.png';
-      case 'upsize':
+      case 'upscale':
         return 'assets/images/upsizemod_icon.png';
-      case 'downsize':
+      case 'downscale':
         return 'assets/images/downsizemod_icon.png';
       default:
         return 'assets/images/rewindmod.png'; // fallback
