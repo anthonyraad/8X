@@ -8,6 +8,28 @@ import 'tactile_palette.dart';
 /// Card art ratio shared with the classic PNGs (300 x 450).
 const double kTactileCardAspect = 300 / 450;
 
+/// Solid face fill for a 3X Arcade gimmick (Binary has no tint of its own).
+Color arcadeGimmickFill(ArcadeGimmick gimmick) {
+  switch (gimmick) {
+    case ArcadeGimmick.charmed:
+      return TactilePalette.charmedSeafoam;
+    case ArcadeGimmick.hexed:
+      return TactilePalette.hexedBlack;
+    case ArcadeGimmick.rushed:
+      return TactilePalette.rushedRed;
+    case ArcadeGimmick.winged:
+      return TactilePalette.wingedBlue;
+    case ArcadeGimmick.chaotic:
+      return TactilePalette.chaoticDarkGrey;
+    case ArcadeGimmick.binary:
+      return TactilePalette.cream;
+  }
+}
+
+/// Unlocks playmat tiles: same width as a card, 20% shorter (10% cropped top
+/// and bottom) so the 3×4 grid fits without scrolling.
+const double kTactilePlaymatPreviewAspect = kTactileCardAspect / 0.8;
+
 /// Numeric value of a card asset name ('2'..'14', 'j', 'q', 'k', 'a').
 int? tactileCardNumber(String value) {
   switch (value.toLowerCase()) {
@@ -60,6 +82,7 @@ class TactileCardFace extends StatelessWidget {
     this.wearEquip = false,
     this.equippedId,
     this.forceChaotic = false,
+    this.arcadeGimmicks = const {},
   });
 
   final String value;
@@ -78,45 +101,90 @@ class TactileCardFace extends StatelessWidget {
   /// Chaotic trial hand copies keep the cloudy mark while their face cycles.
   final bool forceChaotic;
 
+  /// 3X Arcade per-card tags (up to two). Binary is face-only via [value].
+  final Set<ArcadeGimmick> arcadeGimmicks;
+
   @override
   Widget build(BuildContext context) {
     final label = tactileCardLabel(value, isJoker);
+    final arcadePaint = arcadeGimmicks
+        .where((g) => g != ArcadeGimmick.binary)
+        .toList(growable: false);
     // A hexed card (Hexed trial) wins over any equipped card variant.
-    final hexedMatch = !inverted && HexedCard.matches(value, isJoker: isJoker);
-    final charmedMatch = !inverted && CharmedCard.matches(value, isJoker: isJoker);
-    final chaoticMatch =
-        !inverted && (forceChaotic || ChaoticCard.matches(value, isJoker: isJoker));
+    final hexedMatch = !inverted &&
+        (arcadePaint.contains(ArcadeGimmick.hexed) ||
+            HexedCard.matches(value, isJoker: isJoker));
+    final charmedMatch = !inverted &&
+        (arcadePaint.contains(ArcadeGimmick.charmed) ||
+            CharmedCard.matches(value, isJoker: isJoker));
+    final rushedMatch = !inverted &&
+        (arcadePaint.contains(ArcadeGimmick.rushed) ||
+            RushedCard.matches(value, isJoker: isJoker));
+    final wingedMatch = !inverted &&
+        (arcadePaint.contains(ArcadeGimmick.winged) ||
+            WingedCard.matches(value, isJoker: isJoker));
+    final chaoticMatch = !inverted &&
+        (forceChaotic ||
+            arcadePaint.contains(ArcadeGimmick.chaotic) ||
+            ChaoticCard.matches(value, isJoker: isJoker));
+    // Two arcade paints (or Lucky hexed+charmed): diagonal split.
+    final arcadeSplit = arcadePaint.length >= 2;
     // Lucky Mode can curse and bless the same card: half black, half seafoam.
-    final both = hexedMatch && charmedMatch;
-    final hexed = hexedMatch && !both;
-    final charmed = !hexedMatch && charmedMatch || both;
-    final chaotic = chaoticMatch && !hexed && !charmed;
+    final both = !arcadeSplit && hexedMatch && charmedMatch;
+    final hexed = hexedMatch && !both && !arcadeSplit;
+    final charmed = (!hexedMatch && charmedMatch || both) && !arcadeSplit;
+    // Priority after hexed/charmed: rushed → winged → chaotic.
+    final rushed = rushedMatch && !hexed && !charmed && !both && !arcadeSplit;
+    final winged = wingedMatch && !hexed && !charmed && !both && !rushed && !arcadeSplit;
+    final chaotic =
+        chaoticMatch && !hexed && !charmed && !both && !rushed && !winged && !arcadeSplit;
     // XL cards are grey with cream type; they never take an equipped inversion.
-    final xl = !hexed && !charmed && !chaotic && isXlCardRank(value);
+    final xl =
+        !arcadeSplit && !hexed && !charmed && !rushed && !winged && !chaotic && isXlCardRank(value);
     // Downscaled .5 ranks: cream face, XL grey numeral.
-    final halfRank = !hexed && !charmed && !chaotic && !xl && isHalfValueRank(value);
-    final showInverted = !hexed &&
+    final halfRank = !arcadeSplit &&
+        !hexed &&
         !charmed &&
+        !rushed &&
+        !winged &&
+        !chaotic &&
+        !xl &&
+        isHalfValueRank(value);
+    final showInverted = !arcadeSplit &&
+        !hexed &&
+        !charmed &&
+        !rushed &&
+        !winged &&
         !chaotic &&
         !xl &&
         !halfRank &&
         (inverted ||
             (wearEquip && InversionEquip.matchesCard(value, isJoker: isJoker)) ||
             InversionEquip.cardMatches(equippedId, value, isJoker: isJoker));
-    final numberColor = showInverted || hexed || charmed || chaotic || xl
+    final specialFace = arcadeSplit || hexed || charmed || rushed || winged || chaotic || xl;
+    final numberColor = showInverted || specialFace
         ? TactilePalette.cream
         : halfRank
             ? TactilePalette.xlGrey
             : label.color;
-    final fill = hexed
-        ? TactilePalette.hexedBlack
-        : charmed
-            ? TactilePalette.charmedSeafoam
-            : chaotic
-                ? TactilePalette.chaoticDarkGrey
-                : xl
-                    ? TactilePalette.xlGrey
-                    : (showInverted ? label.color : TactilePalette.cream);
+    final arcadePrimary =
+        arcadeSplit ? arcadeGimmickFill(arcadePaint[0]) : null;
+    final arcadeSecondary =
+        arcadeSplit ? arcadeGimmickFill(arcadePaint[1]) : null;
+    final fill = arcadePrimary ??
+        (hexed
+            ? TactilePalette.hexedBlack
+            : charmed
+                ? TactilePalette.charmedSeafoam
+                : rushed
+                    ? TactilePalette.rushedRed
+                    : winged
+                        ? TactilePalette.wingedBlue
+                        : chaotic
+                            ? TactilePalette.chaoticDarkGrey
+                            : xl
+                                ? TactilePalette.xlGrey
+                                : (showInverted ? label.color : TactilePalette.cream));
     return Center(
       child: AspectRatio(
         aspectRatio: kTactileCardAspect,
@@ -136,11 +204,15 @@ class TactileCardFace extends StatelessWidget {
               scale: s,
               depth: depth,
               fill: fill,
-              hexed: hexed,
-              charmed: charmed,
-              chaotic: chaotic,
+              hexed: hexed || arcadePaint.contains(ArcadeGimmick.hexed),
+              charmed: charmed || arcadePaint.contains(ArcadeGimmick.charmed),
+              rushed: rushed || arcadePaint.contains(ArcadeGimmick.rushed),
+              winged: winged || arcadePaint.contains(ArcadeGimmick.winged),
+              chaotic: chaotic || arcadePaint.contains(ArcadeGimmick.chaotic),
               xl: xl,
-              split: both,
+              split: both || arcadeSplit,
+              splitFill: arcadeSecondary ??
+                  (both ? TactilePalette.hexedBlack : null),
             ),
             child: SizedBox(
               width: w,
@@ -274,18 +346,24 @@ class _CardFacePainter extends CustomPainter {
     required this.fill,
     this.hexed = false,
     this.charmed = false,
+    this.rushed = false,
+    this.winged = false,
     this.chaotic = false,
     this.xl = false,
     this.split = false,
+    this.splitFill,
   });
   final double scale;
   final double depth;
   final Color fill;
   final bool hexed;
   final bool charmed;
+  final bool rushed;
+  final bool winged;
   final bool chaotic;
   final bool xl;
   final bool split;
+  final Color? splitFill;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -293,6 +371,7 @@ class _CardFacePainter extends CustomPainter {
     final radius = 12 * s;
     final bodyH = size.height - depth;
     final body = RRect.fromLTRBR(0, 0, size.width, bodyH, Radius.circular(radius));
+    final special = hexed || charmed || rushed || winged || chaotic || xl || split;
     TactilePalette.paintSlab(
       canvas,
       size,
@@ -303,18 +382,17 @@ class _CardFacePainter extends CustomPainter {
       // A black hexed face gets only a faint sheen so it stays black.
       highlight: hexed
           ? const Color(0x1FFFFFFF)
-          : charmed
+          : charmed || rushed || winged || split
               ? const Color(0x59FFFFFF)
               : chaotic
                   ? const Color(0x33FFFFFF)
                   : xl
                       ? const Color(0x40FFFFFF)
                       : const Color(0xCCFFFFFF),
-      shade: (hexed || charmed || chaotic || xl)
-          ? const Color(0x00000000)
-          : const Color(0x38B2803C),
-      splitFill: split ? TactilePalette.hexedBlack : null,
+      shade: special ? const Color(0x00000000) : const Color(0x38B2803C),
+      splitFill: split ? (splitFill ?? TactilePalette.hexedBlack) : null,
     );
+    if (winged) _paintWingedGradient(canvas, body);
     if (chaotic) _paintChaoticClouds(canvas, body);
     // Inner keyline.
     final inner = RRect.fromLTRBR(6 * s, 6 * s, size.width - 6 * s, size.height - depth - 6 * s,
@@ -326,14 +404,33 @@ class _CardFacePainter extends CustomPainter {
         ..strokeWidth = 1.6 * s
         ..color = hexed
             ? TactilePalette.cream.withValues(alpha: 0.18)
-            : charmed
+            : (charmed || rushed || winged || chaotic)
                 ? TactilePalette.cream.withValues(alpha: 0.35)
-                : chaotic
-                    ? TactilePalette.cream.withValues(alpha: 0.35)
-                    : xl
-                        ? TactilePalette.cream.withValues(alpha: 0.28)
-                        : TactilePalette.ink.withValues(alpha: 0.12),
+                : xl
+                    ? TactilePalette.cream.withValues(alpha: 0.28)
+                    : TactilePalette.ink.withValues(alpha: 0.12),
     );
+  }
+
+  /// Top-left → bottom-right light blue → blue → lavender wash.
+  void _paintWingedGradient(Canvas canvas, RRect body) {
+    canvas.save();
+    canvas.clipRRect(body);
+    final rect = body.outerRect;
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..shader = const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            TactilePalette.wingedLightBlue,
+            TactilePalette.wingedBlue,
+            TactilePalette.wingedLavender,
+          ],
+        ).createShader(rect),
+    );
+    canvas.restore();
   }
 
   /// Soft overlapping blobs: purple, dark grey, light grey, light blue.
@@ -379,9 +476,12 @@ class _CardFacePainter extends CustomPainter {
       old.fill != fill ||
       old.hexed != hexed ||
       old.charmed != charmed ||
+      old.rushed != rushed ||
+      old.winged != winged ||
       old.chaotic != chaotic ||
       old.xl != xl ||
-      old.split != split;
+      old.split != split ||
+      old.splitFill != splitFill;
 }
 
 /// A locked slot in the Unlocks gallery: the plain cream slab and a lock.
@@ -441,10 +541,10 @@ const List<CardbackOption> kCardbackOptions = [
   CardbackOption(name: 'Amber', asset: 'assets/images/cardback3.png', back: TactileBack.amber, sharpStreak: 5),
   CardbackOption(name: 'Amethyst', asset: 'assets/images/cardback4.png', back: TactileBack.amethyst, sharpStreak: 7),
   CardbackOption(name: 'Opal', asset: 'assets/images/cardback5.png', back: TactileBack.opal, sharpStreak: 10),
-  CardbackOption(name: 'Emerald', asset: 'assets/images/cardback-emerald.png', back: TactileBack.emerald, trialStreak: 2),
-  CardbackOption(name: 'Sapphire', asset: 'assets/images/cardback-sapphire.png', back: TactileBack.sapphire, trialStreak: 4),
-  CardbackOption(name: 'Ruby', asset: 'assets/images/cardback-ruby.png', back: TactileBack.ruby, trialStreak: 6),
-  CardbackOption(name: 'Ametrine', asset: 'assets/images/cardback-ametrine.png', back: TactileBack.ametrine, trialStreak: 8),
+  CardbackOption(name: 'Emerald', asset: 'assets/images/cardback-emerald.png', back: TactileBack.emerald, trialStreak: 3),
+  CardbackOption(name: 'Sapphire', asset: 'assets/images/cardback-sapphire.png', back: TactileBack.sapphire, trialStreak: 5),
+  CardbackOption(name: 'Ruby', asset: 'assets/images/cardback-ruby.png', back: TactileBack.ruby, trialStreak: 7),
+  CardbackOption(name: 'Ametrine', asset: 'assets/images/cardback-ametrine.png', back: TactileBack.ametrine, trialStreak: 10),
 ];
 
 /// Asset of the cardback unlocked by reaching Trials round [round] (a streak of
@@ -455,6 +555,12 @@ String? trialRoundCardbackAsset(int round) {
   }
   return null;
 }
+
+/// Trial streak backs (Emerald / Sapphire / Ruby / Ametrine) only ship as
+/// tactile gems — there is no classic `cardback-*.png` raster. Loading those
+/// paths with [Image.asset] shows Flutter's debug red X.
+bool cardbackHasClassicPng(String? asset) =>
+    cardbackForAsset(asset).trialStreak == null;
 
 CardbackOption cardbackForName(String? name) {
   for (final option in kCardbackOptions) {
@@ -480,7 +586,9 @@ TactileBack tactileBackForAsset(String? asset) => cardbackForAsset(asset).back;
 
 String tactileGemAsset(TactileBack b) => 'assets/images/tactile/gem_${b.name}.png';
 
-/// A playmat recolor, framed at the same size and shape as a card back.
+/// A playmat recolor preview for the Unlocks grid. Tiles use
+/// [kTactilePlaymatPreviewAspect] (20% shorter than a card); [BoxFit.cover]
+/// center-crops the playmat so 10% is trimmed from the top and bottom.
 class TactilePlaymatPreview extends StatelessWidget {
   const TactilePlaymatPreview({super.key, required this.asset});
 
@@ -695,8 +803,16 @@ class _CardBackPainter extends CustomPainter {
       return (label: '↓', caption: 'DOWNSCALE', color: TactilePalette.lavender);
     case 'upscale':
       return (label: '↑', caption: 'UPSCALE', color: TactilePalette.mint);
+    case '±0.5':
+      return (label: '±0.5', caption: 'PLUS/MINUS', color: TactilePalette.orange);
+    case '±1':
+      return (label: '±1', caption: 'PLUS/MINUS', color: TactilePalette.orange);
+    case '±2':
+      return (label: '±2', caption: 'PLUS/MINUS', color: TactilePalette.orange);
     case '±4':
       return (label: '±4', caption: 'PLUS/MINUS', color: TactilePalette.orange);
+    case 'shield':
+      return (label: 'S', caption: 'SHIELD', color: TactilePalette.mint);
   }
   if (type.startsWith('-')) {
     return (label: '−${type.substring(1)}', caption: 'MINUS ${type.substring(1)}', color: TactilePalette.lavender);

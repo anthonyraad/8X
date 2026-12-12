@@ -15,6 +15,9 @@ class CardWidget extends StatelessWidget {
   /// Paint the Chaotic trial face even when [value] has cycled away from the rank.
   final bool forceChaotic;
 
+  /// 3X Arcade per-card tags (up to two).
+  final Set<ArcadeGimmick> arcadeGimmicks;
+
   // Default asset used for card backs; can be changed at runtime.
   static String defaultCardBackAsset = 'assets/images/cardback.png';
 
@@ -28,23 +31,32 @@ class CardWidget extends StatelessWidget {
     this.wearEquip = false,
     this.equippedId,
     this.forceChaotic = false,
+    this.arcadeGimmicks = const {},
   });
 
   @override
   Widget build(BuildContext context) {
-    // XL cards have no classic PNG; always draw the grey Tactile face.
-    if ((GameVisuals.isTactile || isXlCardRank(value)) && !isPrize) {
+    final backAsset = cardBackAsset ?? CardWidget.defaultCardBackAsset;
+    // XL / half ranks have no classic PNG. Trial backs (emerald…) only exist
+    // as tactile gems — never Image.asset those paths (debug red X).
+    final tactileBack =
+        isCardBack && (GameVisuals.isTactile || !cardbackHasClassicPng(backAsset));
+    final tactileFace = !isCardBack &&
+        !isPrize &&
+        (GameVisuals.isTactile || isXlCardRank(value) || isHalfValueRank(value));
+    if (tactileBack || tactileFace) {
       return SizedBox(
         width: 100,
         height: 150,
         child: isCardBack
-            ? TactileCardBack(asset: cardBackAsset ?? CardWidget.defaultCardBackAsset)
+            ? TactileCardBack(asset: backAsset)
             : TactileCardFace(
                 value: value,
                 isJoker: isJoker,
                 wearEquip: wearEquip,
                 equippedId: equippedId,
                 forceChaotic: forceChaotic,
+                arcadeGimmicks: arcadeGimmicks,
               ),
       );
     }
@@ -52,7 +64,7 @@ class CardWidget extends StatelessWidget {
     String assetName;
 
     if (isCardBack) {
-      assetName = cardBackAsset ?? CardWidget.defaultCardBackAsset;
+      assetName = backAsset;
     } else if (isPrize) {
       assetName = 'assets/images/prize.png';
     } else if (isJoker) {

@@ -94,6 +94,7 @@ class TactileSlabButton extends StatefulWidget {
     required this.label,
     required this.onPressed,
     this.color = TactilePalette.sun,
+    this.splitColor,
     this.textColor = TactilePalette.ink,
     this.fontSize = 26,
     this.height = 62,
@@ -114,6 +115,8 @@ class TactileSlabButton extends StatefulWidget {
   final String label;
   final VoidCallback? onPressed;
   final Color color;
+  /// When set, paints the bottom-right diagonal half in this color (left/[color]).
+  final Color? splitColor;
   final Color textColor;
   final double fontSize;
   final double height;
@@ -205,6 +208,7 @@ class _TactileSlabButtonState extends State<TactileSlabButton> with SingleTicker
                   child: CustomPaint(
                     painter: _ButtonPainter(
                       color: widget.color,
+                      splitColor: widget.splitColor,
                       depth: widget.depth,
                       press: pose.press,
                       radius: widget.radius,
@@ -263,11 +267,13 @@ class _ButtonPainter extends CustomPainter {
     required this.color,
     required this.depth,
     required this.press,
+    this.splitColor,
     this.radius = 18,
     this.outline = 3.5,
     this.cssShine = false,
   });
   final Color color;
+  final Color? splitColor;
   final double depth;
   final double press;
   final double radius;
@@ -276,13 +282,23 @@ class _ButtonPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    TactilePalette.paintSlab(canvas, size,
-        fill: color, radius: radius, outline: outline, depth: depth, press: press, cssAngle: cssShine);
+    TactilePalette.paintSlab(
+      canvas,
+      size,
+      fill: color,
+      splitFill: splitColor,
+      radius: radius,
+      outline: outline,
+      depth: depth,
+      press: press,
+      cssAngle: cssShine,
+    );
   }
 
   @override
   bool shouldRepaint(_ButtonPainter old) =>
       old.color != color ||
+      old.splitColor != splitColor ||
       old.depth != depth ||
       old.press != press ||
       old.radius != radius ||
@@ -1588,6 +1604,84 @@ class TactileLeaderboardPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final maxW = MediaQuery.of(context).size.width - 40;
     final width = (isMobile ? 320.0 : 420.0).clamp(0.0, maxW).toDouble();
+    // Cap the list only — avoid Flexible, which expands to maxHeight while
+    // loading and makes the panel flash taller than the final scores list.
+    final listMaxH = MediaQuery.of(context).size.height * 0.7 - 160;
+    final Widget body;
+    if (loading) {
+      body = const Padding(
+        padding: EdgeInsets.symmetric(vertical: 24),
+        child: Center(
+          child: SizedBox(
+            height: 36,
+            width: 36,
+            child: CircularProgressIndicator(color: TactilePalette.sky),
+          ),
+        ),
+      );
+    } else if (entries.isEmpty) {
+      body = const Padding(
+        padding: EdgeInsets.symmetric(vertical: 24),
+        child: Text(
+          'No scores yet',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontFamily: GameVisuals.fontFamily,
+            fontSize: 16,
+            color: TactilePalette.ink,
+          ),
+        ),
+      );
+    } else {
+      body = ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: listMaxH.clamp(120.0, double.infinity)),
+        child: ListView.builder(
+          shrinkWrap: true,
+          itemCount: entries.length,
+          itemBuilder: (context, i) {
+            final e = entries[i];
+            final you = _isYou(e);
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Container(
+                key: you ? const ValueKey('leaderboard-you') : ValueKey('leaderboard-row-$i'),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: you ? TactilePalette.sun : Colors.transparent,
+                  borderRadius: BorderRadius.circular(10),
+                  border: you ? Border.all(color: TactilePalette.ink, width: 2.5) : null,
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        '#${i + 1}  ${e['playerName']}',
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontFamily: GameVisuals.fontFamily,
+                          fontSize: 16,
+                          color: TactilePalette.ink,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '${e['score']}',
+                      style: const TextStyle(
+                        fontFamily: GameVisuals.fontFamily,
+                        fontSize: 16,
+                        color: TactilePalette.ink,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      );
+    }
     return TactilePanel(
       width: width,
       maxHeight: MediaQuery.of(context).size.height * 0.7,
@@ -1605,71 +1699,7 @@ class TactileLeaderboardPanel extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 16),
-          Flexible(
-            child: loading
-                ? const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 24),
-                    child: Center(child: CircularProgressIndicator(color: TactilePalette.sky)),
-                  )
-                : entries.isEmpty
-                    ? const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 24),
-                        child: Text(
-                          'No scores yet',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontFamily: GameVisuals.fontFamily,
-                            fontSize: 16,
-                            color: TactilePalette.ink,
-                          ),
-                        ),
-                      )
-                    : ListView.builder(
-                        shrinkWrap: true,
-                        itemCount: entries.length,
-                        itemBuilder: (context, i) {
-                          final e = entries[i];
-                          final you = _isYou(e);
-                          return Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 4),
-                            child: Container(
-                              key: you ? const ValueKey('leaderboard-you') : ValueKey('leaderboard-row-$i'),
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                              decoration: BoxDecoration(
-                                color: you ? TactilePalette.sun : Colors.transparent,
-                                borderRadius: BorderRadius.circular(10),
-                                border: you ? Border.all(color: TactilePalette.ink, width: 2.5) : null,
-                              ),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      '#${i + 1}  ${e['playerName']}',
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontFamily: GameVisuals.fontFamily,
-                                        fontSize: 16,
-                                        color: TactilePalette.ink,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    '${e['score']}',
-                                    style: const TextStyle(
-                                      fontFamily: GameVisuals.fontFamily,
-                                      fontSize: 16,
-                                      color: TactilePalette.ink,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-          ),
+          body,
           const SizedBox(height: 16),
           SizedBox(
             width: double.infinity,

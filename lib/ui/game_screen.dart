@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'dart:convert';
 import 'dart:math';
 import 'dart:async';
 import 'package:flutter/scheduler.dart' show SchedulerBinding;
@@ -21,6 +22,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../firebase_options.dart';
 import '../multiplayer/quick_match.dart';
 import '../tutorial/tutorial_data.dart';
+
+enum _SettingsPane { main, stats, gallery }
 
 class GameScreen extends StatefulWidget {
   const GameScreen({super.key});
@@ -53,6 +56,19 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
 // Firebase multiplayer variables
   String gameMode = 'ai'; // 'ai', 'human', 'arcade', 'trials', or 'tutorial'
   TrialSpec? _trial;
+  /// Second simultaneous trial (dedicated 2X mode, or every 5th streak round).
+  TrialSpec? _trialB;
+  /// Third simultaneous trial (2X mode every-5th milestone: three at once).
+  TrialSpec? _trialC;
+  /// Home Trials button is in 2X mode (swipe right to enable).
+  bool _doubledTrialsMode = force2xTrialTriplePlaytest;
+  late final AnimationController _trials2xShakeController;
+  /// Home Arcade button is in 3X mode (swipe right to enable).
+  bool _tripledArcadeMode = false;
+  late final AnimationController _arcade3xShakeController;
+  /// Per-card 3X Arcade tags, parallel to [playerHand] / [opponentActualHand].
+  List<Set<ArcadeGimmick>> playerArcadeGimmicks = [];
+  List<Set<ArcadeGimmick>> opponentArcadeGimmicks = [];
   int trialsStreak = 0;
   int trialWins = 0;
   int trialBestStreak = 0;
@@ -70,6 +86,8 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   String? get luckyHexed => luckyCardOf(luckyEffects, LuckyEffectKind.hexed);
   String? get luckyChaotic => luckyCardOf(luckyEffects, LuckyEffectKind.chaotic);
   String? get luckyBinary => luckyCardOf(luckyEffects, LuckyEffectKind.binary);
+  String? get luckyRushed => luckyCardOf(luckyEffects, LuckyEffectKind.rushed);
+  String? get luckyWinged => luckyCardOf(luckyEffects, LuckyEffectKind.winged);
 
   /// Tag appended to the next move sent to Firebase ("Hexed!" or "Charmed!").
   String? _luckyTag;
@@ -83,20 +101,168 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   /// Prize cards each side starts with in a multiplayer game.
   int get _multiplayerStocks => roomLucky ? kLuckyStocks : 3;
 
+  List<TrialSpec> get _activeTrials => [
+        if (_trial != null) _trial!,
+        if (_trialB != null) _trialB!,
+        if (_trialC != null) _trialC!,
+      ];
+
+  TrialSpec? _trialWhere(bool Function(TrialSpec) test) {
+    for (final spec in _activeTrials) {
+      if (test(spec)) return spec;
+    }
+    return null;
+  }
+
   /// The cursed card right now: the Hexed trial's card, or Lucky Mode's.
-  String? get _activeHexedRank => gameMode == 'trials'
-      ? hexedRank(_trial)
-      : (gameMode == 'human' && roomLucky ? luckyHexed : null);
+  String? get _activeHexedRank {
+    if (gameMode == 'trials') {
+      for (final spec in _activeTrials) {
+        final rank = hexedRank(spec);
+        if (rank != null) return rank;
+      }
+      return null;
+    }
+    return gameMode == 'human' && roomLucky ? luckyHexed : null;
+  }
 
   /// The blessed card right now: the Charmed trial's card, or Lucky Mode's.
-  String? get _activeCharmedRank => gameMode == 'trials'
-      ? charmedRank(_trial)
-      : (gameMode == 'human' && roomLucky ? luckyCharmed : null);
+  String? get _activeCharmedRank {
+    if (gameMode == 'trials') {
+      for (final spec in _activeTrials) {
+        final rank = charmedRank(spec);
+        if (rank != null) return rank;
+      }
+      return null;
+    }
+    return gameMode == 'human' && roomLucky ? luckyCharmed : null;
+  }
 
   /// The oscillating card right now: Chaotic trial, or Lucky Mode's chaotic.
-  String? get _activeChaoticRank => gameMode == 'trials'
-      ? chaoticRank(_trial)
-      : (gameMode == 'human' && roomLucky ? luckyChaotic : null);
+  String? get _activeChaoticRank {
+    if (gameMode == 'trials') {
+      for (final spec in _activeTrials) {
+        final rank = chaoticRank(spec);
+        if (rank != null) return rank;
+      }
+      return null;
+    }
+    return gameMode == 'human' && roomLucky ? luckyChaotic : null;
+  }
+
+  /// The rushed card right now: single-card Rushed trial, or Lucky Mode's.
+  String? get _activeRushedRank {
+    if (gameMode == 'trials') {
+      for (final spec in _activeTrials) {
+        final rank = rushedRank(spec);
+        if (rank != null) return rank;
+      }
+      return null;
+    }
+    return gameMode == 'human' && roomLucky ? luckyRushed : null;
+  }
+
+  /// True when Rushed Odds is the active trial (every odd card is rushed).
+  bool get _rushedOddsActive =>
+      gameMode == 'trials' && _activeTrials.any(isRushedOddsTrial);
+
+  /// The winged card right now: single-card Winged trial, or Lucky Mode's.
+  String? get _activeWingedRank {
+    if (gameMode == 'trials') {
+      for (final spec in _activeTrials) {
+        final rank = wingedRank(spec);
+        if (rank != null) return rank;
+      }
+      return null;
+    }
+    return gameMode == 'human' && roomLucky ? luckyWinged : null;
+  }
+
+  /// True when Winged Evens is the active trial (every even card is winged).
+  bool get _wingedEvensActive =>
+      gameMode == 'trials' && _activeTrials.any(isWingedEvensTrial);
+
+  bool _cardIsRushed(String card) {
+    if (_rushedOddsActive) return cardMatchesOddParity(card);
+    return cardMatchesTrialRank(card, _activeRushedRank);
+  }
+
+  bool _cardIsWinged(String card) {
+    if (_wingedEvensActive) return cardMatchesEvenParity(card);
+    return cardMatchesTrialRank(card, _activeWingedRank);
+  }
+
+  bool _handIndexIsWinged(int index, {required bool forPlayer}) {
+    if (_tripledArcadeMode && gameMode == 'arcade') {
+      final tags =
+          forPlayer ? _playerArcadeTagsAt(index) : _opponentArcadeTagsAt(index);
+      if (tags.contains(ArcadeGimmick.winged)) return true;
+    }
+    final hand = forPlayer ? playerHand : opponentActualHand;
+    if (index < 0 || index >= hand.length) return false;
+    return _cardIsWinged(hand[index]);
+  }
+
+  bool _handHasRushed(List<String> hand) => hand.any(_cardIsRushed);
+
+  Color get _playSelectionBorder => GameVisuals.selectedCardBorder;
+
+  Color get _playSelectionGlow => GameVisuals.selectedCardGlow;
+
+  Color get _playSelectionRowBorder => GameVisuals.selectionRowBorder;
+
+  Color get _playModifierSelectedBorder => GameVisuals.modifierSelectedBorder;
+
+  void _clearActiveModifierSelection() {
+    activePlayerModifier = null;
+    activePlayerModifierIndex = null;
+    activePlayerModifiers = [];
+    activePlayerModifierIndices = [];
+    showModifierSelection = false;
+  }
+
+  List<String> _selectedPlayModifiers() {
+    if (activePlayerModifier != null) return [activePlayerModifier!];
+    return const [];
+  }
+
+  String? _selectedPlayModifierLabel() {
+    final mods = _selectedPlayModifiers();
+    if (mods.isEmpty) return null;
+    return mods.join('+');
+  }
+
+  void _markModifierSlotUsed(int index) {
+    if (index < 0 || index >= playerAvailableModifiers.length) return;
+    final modifier = playerAvailableModifiers[index];
+    if (_isChargedTrialMod(modifier)) {
+      if (_trialModRemaining > 0) {
+        _trialModRemaining--;
+        _trialModUsedThisTurn = true;
+      }
+      playerModifiers[modifier] = _trialModRemaining <= 0;
+    } else {
+      playerModifiers[modifier] = true;
+    }
+  }
+
+  void _markAppliedPlayModifiers() {
+    if (activePlayerModifier != null) {
+      _markModifierUsed(activePlayerModifier!);
+    }
+  }
+
+  bool _modifierSlotSelected(int index) =>
+      activePlayerModifierIndex == index;
+
+  /// If the player just gained a rushed card mid-turn, snap the clock to 2s.
+  void _clampTimerForRushedHand() {
+    if (!isPlayerTurn || _trialsUseSharedClock || gameOver) return;
+    if (!_handHasRushed(playerHand)) return;
+    if (timerSeconds > 2) {
+      setState(() => timerSeconds = 2);
+    }
+  }
   String unlocksTab = 'cardbacks';
   Set<String> unlockedInversions = {};
   String? equippedCard;
@@ -107,6 +273,10 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   bool _trialModUsedThisTurn = false;
   /// Copycat may fire only once per player turn.
   bool _copycatUsedThisTurn = false;
+  /// Shield may attach to a play only once per player turn.
+  bool _shieldUsedThisTurn = false;
+  /// After a Shield play, the opponent's next point is blocked once.
+  bool _shieldBlocksOpponentPoint = false;
   int _trialModRemaining = 0;
   bool _trialEquipPending = false;
   /// Latched when [loadTrial] runs: this run started a previously completed trial.
@@ -140,7 +310,9 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   bool _playmatProgressReady = false;
   int perfectSharpStreak = 0;
   int multiplayerWins = 0;
+  int multiplayerLosses = 0;
   Set<String> completedTrials = {};
+  Map<String, int> trialWinCounts = {};
   bool isTransitioning = false;
 
   int aiDifficulty = 1; // 1 = Easy, 2 = Medium, 3 = Hard
@@ -209,6 +381,8 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   /// Bumped whenever a match is dealt so delayed AI turns from the prior game no-op.
   int _opponentTurnEpoch = 0;
   bool showSettings = false;
+  /// Which Settings sub-page is open. Reset whenever Settings closes.
+  _SettingsPane _settingsPane = _SettingsPane.main;
   bool volumeEnabled = true;
   bool _hasEverConnected = false; // True once game has started with 2 players
   bool _isIntentionallyLeaving = false; // True when user deliberately cancels/leaves
@@ -230,11 +404,14 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   List<Map<String, dynamic>>? _leaderboardEntries;
   int arcadeHighestStreak = 0; // Highest streak in current run
   int arcadeValidPlaysCount = 0; // Total valid plays made in current run
-  int arcadeSurvivalTime = 0; // Seconds survived
+  int arcadeSurvivalTime = 0; // Seconds survived (wall-clock, not rushed ticks)
+  int _arcadeSurvivalMs = 0;
   int consecutivePlayerWins = 0; // Streak for player valid plays
   int consecutiveOpponentWins = 0; // Streak for opponent valid plays
   bool hasShuffledThisTurn = false; // One shuffle allowed per turn
   int arcadeStartingTime = 20; // Starting timer for arcade mode
+  /// Non-scoring plays made while the clock was stuck at 1s. Three ends the run.
+  int _arcadeOneSecondMissStreak = 0;
 
   // Track valid plays by player in current match
   int playerValidPlaysCount = 0;
@@ -255,6 +432,11 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   late Animation<double> _mulliganShakeAnimation;
   bool _isMulliganAnimating = false;
   int? _shufflingCardIndex; // Track which card is being shuffled in arcade mode
+  /// Bumps on each winged mulligan so a stale shake callback cannot latch state.
+  int _wingedMulliganEpoch = 0;
+
+  /// Slots that have already deal-flipped; remounts must not flip again.
+  final Set<int> _modifierSlotsRevealed = {};
 
   String message = '';
   List<int> selectedIndices = [];
@@ -308,6 +490,11 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
   };
 
   String? activePlayerModifier; // Currently selected modifier for this turn
+  /// Which slot is selected when several copies share a name (Shield, Score-with).
+  int? activePlayerModifierIndex;
+  /// Legacy multi-mod lists (kept cleared; unused by current Winged).
+  List<String> activePlayerModifiers = [];
+  List<int> activePlayerModifierIndices = [];
   bool showModifierSelection = false;
 
   List<String> playerAvailableModifiers = [];
@@ -391,6 +578,10 @@ List<String> availableCardbacks = ['cardback']; // List of unlocked cardbacks
       'downscale': 'downscale',
       'upscale': 'upscale',
       '±4': 'plusMinusFour',
+      '±0.5': 'plusMinusHalf',
+      '±1': 'plusMinusOne',
+      '±2': 'plusMinusTwo',
+      'shield': 'shield',
     };
 
     return keyMapping;
@@ -549,8 +740,33 @@ Future<void> _loadUnlockedInversions() async {
       _syncInversionEquip();
     });
     _publishEquippedCard();
+    _applyPlaytestUnlocksIfNeeded();
     _unlockPlaymatsIfNeeded();
   } catch (_) {}
+}
+
+/// TEMP: grant every unlockable while [kUnlockAllForPlaytest] is on.
+void _applyPlaytestUnlocksIfNeeded() {
+  if (!unlockAllForPlaytest || !mounted) return;
+  setState(() {
+    for (final rank in TrialSpec.uniqueCardRanks) {
+      unlockedInversions.add('card:$rank');
+    }
+    for (final modifier in TrialSpec.unlockModifiers) {
+      unlockedInversions.add('mod:$modifier');
+    }
+    unlockedOpal = true;
+    unlockedOnyx = true;
+    unlockedAmber = true;
+    unlockedAmethyst = true;
+    unlockedSapphire = true;
+    unlockedEmerald = true;
+    unlockedRuby = true;
+    unlockedAmetrine = true;
+    unlockedPlaymats.addAll(GameVisuals.playmatRecolors);
+    enabledPlaymats.addAll(GameVisuals.playmatRecolors);
+    completedTrials.addAll(kTrialCompletionIds);
+  });
 }
 
 Future<void> _saveUnlockedInversions() async {
@@ -694,10 +910,17 @@ String? _remoteEquippedCard(int index) {
 }
 
 void _rememberTrialUnlock() {
-  final spec = _trial;
-  if (spec == null) return;
+  for (final spec in _activeTrials) {
+    _rememberOneTrialUnlock(spec);
+  }
+}
+
+void _rememberOneTrialUnlock(TrialSpec spec) {
   final completion = trialCompletionId(spec);
-  if (completion != null) completedTrials.add(completion);
+  if (completion != null) {
+    completedTrials.add(completion);
+    trialWinCounts[completion] = (trialWinCounts[completion] ?? 0) + 1;
+  }
   final id = inversionIdForCompletedTrial(spec);
   if (id != null && !unlockedInversions.contains(id)) {
     unlockedInversions.add(id);
@@ -839,12 +1062,33 @@ Future<void> _loadEnabledPlaymats() async {
       unlockedPlaymats.addAll(earned.where(GameVisuals.playmatRecolors.contains));
       perfectSharpStreak = prefs.getInt('perfectSharpStreak') ?? perfectSharpStreak;
       multiplayerWins = prefs.getInt('multiplayerWins') ?? multiplayerWins;
-      completedTrials.addAll(prefs.getStringList('completedTrials') ?? const <String>[]);
+      multiplayerLosses = prefs.getInt('multiplayerLosses') ?? multiplayerLosses;
+      completedTrials.addAll(
+        (prefs.getStringList('completedTrials') ?? const <String>[])
+            .map(migrateTrialCompletionId),
+      );
+      final countsRaw = prefs.getString('trialWinCounts');
+      if (countsRaw != null && countsRaw.isNotEmpty) {
+        final decoded = jsonDecode(countsRaw);
+        if (decoded is Map) {
+          trialWinCounts = {
+            for (final e in decoded.entries)
+              migrateTrialCompletionId(e.key.toString()): (e.value as num).toInt(),
+          };
+        }
+      }
+      // Older installs only stored completion, not counts — treat as 1 win.
+      for (final id in completedTrials) {
+        trialWinCounts.putIfAbsent(id, () => 1);
+      }
     });
   } catch (_) {
   } finally {
     _playmatProgressReady = true;
-    if (mounted) _unlockPlaymatsIfNeeded();
+    if (mounted) {
+      _applyPlaytestUnlocksIfNeeded();
+      _unlockPlaymatsIfNeeded();
+    }
   }
 }
 
@@ -855,11 +1099,16 @@ Future<void> _savePlaymatProgress() async {
     await prefs.setStringList('unlockedPlaymats', unlockedPlaymats.toList());
     await prefs.setInt('perfectSharpStreak', perfectSharpStreak);
     await prefs.setInt('multiplayerWins', multiplayerWins);
+    await prefs.setInt('multiplayerLosses', multiplayerLosses);
     await prefs.setStringList('completedTrials', completedTrials.toList());
+    await prefs.setString('trialWinCounts', jsonEncode(trialWinCounts));
   } catch (_) {}
 }
 
-/// How many of the unlocks required by playmat 6 the player already owns.
+/// Playmats after the six gimmick-set unlocks (harder progression mats).
+static const int kHardPlaymatOffset = 6;
+
+/// How many of the unlocks required by the final playmat the player already owns.
 int get _everyOtherUnlockProgress {
   var n = 0;
   if (unlockedOnyx) n++;
@@ -873,43 +1122,66 @@ int get _everyOtherUnlockProgress {
   for (final rank in TrialSpec.uniqueCardRanks) {
     if (unlockedInversions.contains('card:$rank')) n++;
   }
-  for (final modifier in TrialSpec.modifiers) {
+  for (final modifier in TrialSpec.unlockModifiers) {
     if (unlockedInversions.contains('mod:$modifier')) n++;
   }
-  for (var i = 0; i < 5; i++) {
+  // Every unlockable playmat except the final "every unlock" mat itself.
+  for (var i = 0; i < GameVisuals.playmatRecolors.length - 1; i++) {
     if (unlockedPlaymats.contains(GameVisuals.playmatRecolors[i])) n++;
   }
   return n;
 }
 
 int get _everyOtherUnlockTotal =>
-    8 + TrialSpec.uniqueCardRanks.length + TrialSpec.modifiers.length + 5;
+    8 +
+    TrialSpec.uniqueCardRanks.length +
+    TrialSpec.unlockModifiers.length +
+    (GameVisuals.playmatRecolors.length - 1);
+
+(String message, String emphasis) _gimmickPlaymatToast(String label, TrialKind kind) {
+  final ids = gimmickTrialCompletionIds(kind);
+  final n = completedTrials.intersection(ids).length.clamp(0, ids.length);
+  final emphasis = 'every $label trial';
+  return ('Complete $emphasis to unlock. ($n/${ids.length})', emphasis);
+}
 
 /// Locked-playmat toast copy, with live progress where it applies.
 (String message, String emphasis) _playmatLockToast(int index) {
   switch (index) {
     case 0:
+      return _gimmickPlaymatToast('Charmed', TrialKind.charmed);
+    case 1:
+      return _gimmickPlaymatToast('Hexed', TrialKind.hexed);
+    case 2:
+      return _gimmickPlaymatToast('Binary', TrialKind.binary);
+    case 3:
+      return _gimmickPlaymatToast('Chaotic', TrialKind.chaotic);
+    case 4:
+      return _gimmickPlaymatToast('Winged', TrialKind.winged);
+    case 5:
+      return _gimmickPlaymatToast('Rushed', TrialKind.rushed);
+    case 6:
       const emphasis = '3 consecutive perfect Sharp games';
       return ('Win $emphasis to unlock.', emphasis);
-    case 1:
-      final n = totalWins.clamp(0, 50);
-      const emphasis = '50 Sharp games';
-      return ('Win $emphasis to unlock. ($n/50)', emphasis);
-    case 2:
-      final n = multiplayerWins.clamp(0, 50);
-      const emphasis = '50 multiplayer games';
-      return ('Win $emphasis to unlock. ($n/50)', emphasis);
-    case 3:
+    case 7:
+      final n = totalWins.clamp(0, 100);
+      const emphasis = '100 Sharp games';
+      return ('Win $emphasis to unlock. ($n/100)', emphasis);
+    case 8:
+      final n = multiplayerWins.clamp(0, 100);
+      const emphasis = '100 multiplayer games';
+      return ('Win $emphasis to unlock. ($n/100)', emphasis);
+    case 9:
       final total = kTrialCompletionIds.length;
       final n = completedTrials.intersection(kTrialCompletionIds).length.clamp(0, total);
       const emphasis = 'every trial';
       return ('Complete $emphasis to unlock. ($n/$total)', emphasis);
-    case 4:
+    case 10:
       final score = arcadeScore > arcadeHighScore ? arcadeScore : arcadeHighScore;
       final n = score.clamp(0, 5000);
       const emphasis = '5000';
       return ('Reach an Arcade score of $emphasis to unlock. ($n/5000)', emphasis);
-    case 5:
+    case 11:
       final n = _everyOtherUnlockProgress.clamp(0, _everyOtherUnlockTotal);
       const emphasis = 'every unlock';
       return ('Get $emphasis. ($n/$_everyOtherUnlockTotal)', emphasis);
@@ -932,10 +1204,10 @@ bool get _ownsEveryOtherUnlock {
   for (final rank in TrialSpec.uniqueCardRanks) {
     if (!unlockedInversions.contains('card:$rank')) return false;
   }
-  for (final modifier in TrialSpec.modifiers) {
+  for (final modifier in TrialSpec.unlockModifiers) {
     if (!unlockedInversions.contains('mod:$modifier')) return false;
   }
-  for (var i = 0; i < 5; i++) {
+  for (var i = 0; i < GameVisuals.playmatRecolors.length - 1; i++) {
     if (!unlockedPlaymats.contains(GameVisuals.playmatRecolors[i])) return false;
   }
   return true;
@@ -950,13 +1222,22 @@ void _unlockPlaymatsIfNeeded() {
     if (unlockedPlaymats.add(GameVisuals.playmatRecolors[index])) earned.add(index);
   }
 
+  // Easier set: finish every trial in a card-gimmick family.
+  if (completedEveryGimmickTrial(completedTrials, TrialKind.charmed)) earn(0);
+  if (completedEveryGimmickTrial(completedTrials, TrialKind.hexed)) earn(1);
+  if (completedEveryGimmickTrial(completedTrials, TrialKind.binary)) earn(2);
+  if (completedEveryGimmickTrial(completedTrials, TrialKind.chaotic)) earn(3);
+  if (completedEveryGimmickTrial(completedTrials, TrialKind.winged)) earn(4);
+  if (completedEveryGimmickTrial(completedTrials, TrialKind.rushed)) earn(5);
+
+  // Harder progression set (same conditions as before, shifted by 6).
   // A perfect Sharp win leaves the opponent on all 3 prizes.
-  if (perfectSharpStreak >= 3) earn(0);
-  if (totalWins >= 50) earn(1);
-  if (multiplayerWins >= 50) earn(2);
-  if (completedTrials.containsAll(kTrialCompletionIds)) earn(3);
-  if (arcadeHighScore >= 5000 || arcadeScore >= 5000) earn(4);
-  if (_ownsEveryOtherUnlock) earn(5);
+  if (perfectSharpStreak >= 3) earn(kHardPlaymatOffset + 0);
+  if (totalWins >= 100) earn(kHardPlaymatOffset + 1);
+  if (multiplayerWins >= 100) earn(kHardPlaymatOffset + 2);
+  if (completedTrials.containsAll(kTrialCompletionIds)) earn(kHardPlaymatOffset + 3);
+  if (arcadeHighScore >= 5000 || arcadeScore >= 5000) earn(kHardPlaymatOffset + 4);
+  if (_ownsEveryOtherUnlock) earn(kHardPlaymatOffset + 5);
   if (earned.isEmpty) return;
   _savePlaymatProgress();
   if (!mounted) return;
@@ -986,6 +1267,7 @@ Future<void> _loadUnlockedCardbacks() async {
       unlockedRuby = prefs.getBool('unlockedRuby') ?? false;
       unlockedAmetrine = prefs.getBool('unlockedAmetrine') ?? false;
     });
+    _applyPlaytestUnlocksIfNeeded();
     _unlockPlaymatsIfNeeded();
   } catch (e) {
     unlockedOpal = false;
@@ -996,6 +1278,7 @@ Future<void> _loadUnlockedCardbacks() async {
     unlockedEmerald = false;
     unlockedRuby = false;
     unlockedAmetrine = false;
+    _applyPlaytestUnlocksIfNeeded();
   }
 }
 
@@ -1074,19 +1357,19 @@ void _unlockTrialCardbacks() {
 
   var changed = false;
   setState(() {
-    if (!unlockedAmetrine && trialsStreak >= 8) {
+    if (!unlockedAmetrine && trialsStreak >= 10) {
       unlockedAmetrine = true;
       changed = true;
     }
-    if (!unlockedRuby && trialsStreak >= 6) {
+    if (!unlockedRuby && trialsStreak >= 7) {
       unlockedRuby = true;
       changed = true;
     }
-    if (!unlockedSapphire && trialsStreak >= 4) {
+    if (!unlockedSapphire && trialsStreak >= 5) {
       unlockedSapphire = true;
       changed = true;
     }
-    if (!unlockedEmerald && trialsStreak >= 2) {
+    if (!unlockedEmerald && trialsStreak >= 3) {
       unlockedEmerald = true;
       changed = true;
     }
@@ -2547,9 +2830,9 @@ void _checkAndUpdateHighScore() {
             }
           }
 
-          // Remove the result indicators from the visible message
-          processedMessage =
-              processedMessage.replaceAll(RegExp(r' \((winning|normal)\)'), '');
+          // Remove result / Lucky tags from the visible dialogue.
+          processedMessage = processedMessage.replaceAll(
+              RegExp(r' \((winning|normal|Hexed!|Charmed!)\)'), '');
 
           return processedMessage;
         }).toList();
@@ -2785,8 +3068,12 @@ void _checkAndUpdateHighScore() {
             if (opponentWonPrize) {
               // Only play sound if opponent still has prize cards left (not the final one)
               if (opponentPrizeCount > 0) {
+                final lastMove = activityLogData.isNotEmpty
+                    ? activityLogData.last.toString()
+                    : '';
+                final charmedWin = lastMove.contains('(Charmed!)');
                 Future.delayed(const Duration(milliseconds: 100), () {
-                  playOpponentPrizeCardSound();
+                  playOpponentPrizeCardSound(charmed: charmedWin);
                 });
               }
               // Trigger opponent win shine animation for multiplayer
@@ -2824,7 +3111,8 @@ void _checkAndUpdateHighScore() {
             _openingDealGate?.cancel();
             _syncChaoticTimer();
             clearSelections();
-            activePlayerModifier = null; // Clears any selected modifiers
+            activePlayerModifier = null;
+            activePlayerModifierIndex = null;
             showModifierSelection = false;
 
             // NEW: Close ace dialog if it's open
@@ -2870,18 +3158,27 @@ void _checkAndUpdateHighScore() {
 
   // First, ensure game over state is set for both players
   if (!gameOver) {
+    final localWin = winner == playerId;
     setState(() {
       gameOver = true;
-      this.winner = winner == playerId ? 'player' : 'opponent';
+      this.winner = localWin ? 'player' : 'opponent';
       message = winnerMessage ??
-          (winner == playerId ? "You win!" : "Opponent wins!");
+          (localWin ? "You win!" : "Opponent wins!");
       isPlayerTurn = false;
+      // Count multiplayer W/L if checkForWin did not already run locally.
+      if (localWin) {
+        multiplayerWins += 1;
+      } else {
+        multiplayerLosses += 1;
+        winStreak = 0;
+      }
       clearSelections();
     });
     turnTimer?.cancel();
+    _savePlaymatProgress();
 
     Future.delayed(const Duration(milliseconds: 100), () {
-      if (winner == playerId) {
+      if (localWin) {
         playGameWinSound();
       } else {
         playGameLossSound();
@@ -3046,6 +3343,7 @@ void _checkAndUpdateHighScore() {
     clearSelections();
     playerMaxHandSize = 2;
     activePlayerModifier = null;
+    activePlayerModifierIndex = null;
     showModifierSelection = false;
     
     // Clear hands so they get re-populated from Firebase
@@ -3371,6 +3669,7 @@ void _checkAndUpdateHighScore() {
         message = '';
         clearSelections();
         activePlayerModifier = null;
+        activePlayerModifierIndex = null;
         showModifierSelection = false;
 
         // Reset dynamic single-player state
@@ -3525,17 +3824,22 @@ void _checkAndUpdateHighScore() {
       message = '';
       clearSelections();
       activePlayerModifier = null;
+      activePlayerModifierIndex = null;
       showModifierSelection = false;
 
       // Reset dynamic single-player state
       winStreak = 0;
       trialsStreak = 0;
       _trial = null;
+      _trialB = null;
+      _trialC = null;
       _trialsBriefing = false;
       _trialScoredWithMod = false;
       _trialFinalPlayOk = false;
       _trialModUsedThisTurn = false;
       _copycatUsedThisTurn = false;
+      _shieldUsedThisTurn = false;
+      _shieldBlocksOpponentPoint = false;
       _trialModRemaining = 0;
       _trialEquipPending = false;
       _trialWasCompleted = false;
@@ -3655,8 +3959,10 @@ void _checkAndUpdateHighScore() {
     gameOver = false;
     clearSelections();
     playerMaxHandSize = 2;
-    activePlayerModifier = null;
-    showModifierSelection = false;
+    activePlayerModifiers = [];
+    activePlayerModifierIndices = [];
+    _clearActiveModifierSelection();
+    _modifierSlotsRevealed.clear();
     playerValidPlaysCount = 0; // Reset valid plays counter for new match
 
     // Reset modifiers for new game
@@ -3699,21 +4005,37 @@ void _checkAndUpdateHighScore() {
   }
 
   @visibleForTesting
-  void loadTrial(TrialSpec spec, {int? streak, bool rotateBackground = false}) {
+  void loadTrial(
+    TrialSpec spec, {
+    TrialSpec? extra,
+    TrialSpec? extra2,
+    int? streak,
+    bool rotateBackground = false,
+  }) {
     turnTimer?.cancel();
     _stopChaoticTimer();
     _openingDealGate?.cancel();
     _openingDealGate = null;
     _trialFirstClearShakeController.stop();
     _trialFirstClearShakeController.value = 0;
-    final wasCompleted = completedTrials.contains(trialCompletionId(spec) ?? '');
+    final ids = [
+      trialCompletionId(spec),
+      if (extra != null) trialCompletionId(extra),
+      if (extra2 != null) trialCompletionId(extra2),
+    ].whereType<String>();
+    final wasCompleted =
+        ids.isNotEmpty && ids.every(completedTrials.contains);
     setState(() {
       if (streak != null) trialsStreak = streak;
       _trial = spec;
+      _trialB = extra;
+      _trialC = extra2;
       _trialScoredWithMod = false;
       _trialFinalPlayOk = false;
       _trialModUsedThisTurn = false;
       _copycatUsedThisTurn = false;
+      _shieldUsedThisTurn = false;
+      _shieldBlocksOpponentPoint = false;
       _trialModRemaining = 0;
       _trialEquipPending = false;
       _trialWasCompleted = wasCompleted;
@@ -3729,13 +4051,169 @@ void _checkAndUpdateHighScore() {
     _setupGame(rotateBackground: rotateBackground);
   }
 
+  /// Upcoming trial index for this begin: 1 on a fresh run, else completed wins + 1.
+  int _upcomingTrialRound({required bool keepStreak}) =>
+      keepStreak ? trialsStreak + 1 : 1;
+
+  /// Dedicated 2X mode's every-5th milestone: three compatible trials at once.
+  bool _shouldRollTrialTriple({required bool keepStreak}) =>
+      _doubledTrialsMode &&
+      _upcomingTrialRound(keepStreak: keepStreak) % 5 == 0;
+
+  /// Dedicated 2X mode (non-milestone), or every 5th round of a regular streak.
+  bool _shouldRollTrialPair({required bool keepStreak}) {
+    if (_shouldRollTrialTriple(keepStreak: keepStreak)) return false;
+    return _doubledTrialsMode ||
+        _upcomingTrialRound(keepStreak: keepStreak) % 5 == 0;
+  }
+
   void _beginTrial({required bool keepStreak, bool rotateBackground = false}) {
+    var keep = keepStreak;
+    // TEMP: jump straight to 2X trial #5 (triple) for playtesting.
+    if (force2xTrialTriplePlaytest && !keep) {
+      _doubledTrialsMode = true;
+      trialsStreak = 4;
+      keep = true;
+    }
+    final opening = !keep;
+    final streakArg = keep ? null : 0;
+    if (_shouldRollTrialTriple(keepStreak: keep)) {
+      final trio = TrialSpec.roll3x(Random(), openingRun: opening);
+      loadTrial(
+        trio.$1,
+        extra: trio.$2,
+        extra2: trio.$3,
+        streak: streakArg,
+        rotateBackground: rotateBackground,
+      );
+      return;
+    }
+    if (_shouldRollTrialPair(keepStreak: keep)) {
+      final pair = TrialSpec.roll2x(Random(), openingRun: opening);
+      loadTrial(
+        pair.$1,
+        extra: pair.$2,
+        streak: streakArg,
+        rotateBackground: rotateBackground,
+      );
+      return;
+    }
     loadTrial(
-      TrialSpec.roll(Random(), openingRun: !keepStreak),
-      streak: keepStreak ? null : 0,
+      TrialSpec.roll(Random(), openingRun: opening),
+      streak: streakArg,
       rotateBackground: rotateBackground,
     );
   }
+
+  @visibleForTesting
+  void beginTrialForTest({required bool keepStreak}) =>
+      _beginTrial(keepStreak: keepStreak);
+
+  @visibleForTesting
+  List<TrialSpec> get activeTrialsForTest => List.unmodifiable(_activeTrials);
+
+  @visibleForTesting
+  bool get doubledTrialsModeForTest => _doubledTrialsMode;
+
+  @visibleForTesting
+  void setDoubledTrialsModeForTest(bool enabled) => _doubledTrialsMode = enabled;
+
+  void _setDoubledTrialsMode(bool enabled) {
+    if (_doubledTrialsMode == enabled) return;
+    MenuSound.play();
+    setState(() => _doubledTrialsMode = enabled);
+    _trials2xShakeController.forward(from: 0);
+  }
+
+  void _setTripledArcadeMode(bool enabled) {
+    if (_tripledArcadeMode == enabled) return;
+    MenuSound.play();
+    setState(() => _tripledArcadeMode = enabled);
+    _arcade3xShakeController.forward(from: 0);
+  }
+
+  /// Rolls a 3X Arcade face + tags from [base], or returns [base] unchanged.
+  ({String card, Set<ArcadeGimmick> gimmicks}) _arcadeDealFrom(String base) {
+    if (!_tripledArcadeMode || gameMode != 'arcade') {
+      return (card: base, gimmicks: <ArcadeGimmick>{});
+    }
+    return rollArcadeDealtCard(base, Random());
+  }
+
+  Set<ArcadeGimmick> _playerArcadeTagsAt(int index) {
+    if (index < 0 || index >= playerArcadeGimmicks.length) return const {};
+    return playerArcadeGimmicks[index];
+  }
+
+  Set<ArcadeGimmick> _opponentArcadeTagsAt(int index) {
+    if (index < 0 || index >= opponentArcadeGimmicks.length) return const {};
+    return opponentArcadeGimmicks[index];
+  }
+
+  bool _arcadeTagsContain(List<Set<ArcadeGimmick>> tags, ArcadeGimmick g) =>
+      tags.any((set) => set.contains(g));
+
+  bool get _arcadeRushedInPlay =>
+      _tripledArcadeMode &&
+      gameMode == 'arcade' &&
+      (_arcadeTagsContain(playerArcadeGimmicks, ArcadeGimmick.rushed) ||
+          _arcadeTagsContain(opponentArcadeGimmicks, ArcadeGimmick.rushed));
+
+  bool get _arcadeChaoticInPlay =>
+      _tripledArcadeMode &&
+      gameMode == 'arcade' &&
+      (_arcadeTagsContain(playerArcadeGimmicks, ArcadeGimmick.chaotic) ||
+          _arcadeTagsContain(opponentArcadeGimmicks, ArcadeGimmick.chaotic));
+
+  Duration get _arcadeTickPeriod => _arcadeRushedInPlay
+      ? const Duration(milliseconds: 500)
+      : const Duration(seconds: 1);
+
+  void _appendArcadeDealt(List<String> hand, List<Set<ArcadeGimmick>> tags, String base) {
+    final dealt = _arcadeDealFrom(base);
+    hand.add(dealt.card);
+    tags.add(dealt.gimmicks);
+  }
+
+  void _removeArcadeHandAt(
+    List<String> hand,
+    List<Set<ArcadeGimmick>> tags,
+    int index,
+  ) {
+    if (index < 0 || index >= hand.length) return;
+    hand.removeAt(index);
+    if (index < tags.length) tags.removeAt(index);
+  }
+
+  /// Inserts a dealt card at [index], keeping arcade tags aligned (safe when
+  /// the tag list is empty outside 3X Arcade / after a clear).
+  void _insertArcadeHandAt(
+    List<String> hand,
+    List<Set<ArcadeGimmick>> tags,
+    int index,
+    String base,
+  ) {
+    final dealt = _arcadeDealFrom(base);
+    hand.insert(index, dealt.card);
+    if (gameMode != 'arcade') return;
+    while (tags.length < index) {
+      tags.add({});
+    }
+    if (index <= tags.length) {
+      tags.insert(index, dealt.gimmicks);
+    } else {
+      tags.add(dealt.gimmicks);
+    }
+  }
+
+  @visibleForTesting
+  bool get tripledArcadeModeForTest => _tripledArcadeMode;
+
+  @visibleForTesting
+  void setTripledArcadeModeForTest(bool enabled) => _tripledArcadeMode = enabled;
+
+  @visibleForTesting
+  List<Set<ArcadeGimmick>> get playerArcadeGimmicksForTest => playerArcadeGimmicks;
 
   void _dismissTrialsBriefing() {
     if (!_trialsBriefing) return;
@@ -3744,80 +4222,75 @@ void _checkAndUpdateHighScore() {
     _syncChaoticTimer();
   }
 
+  /// Adds two extra copies of a Charmed/Hexed/Chaotic/Rushed/Winged rank.
+  /// Shared-pool deals (default / XL) rebuild both halves; player-only deck
+  /// filters only boost the player's side. Parity-wide gimmicks are skipped.
+  void _boostCardGimmickRankInDeal() {
+    String? rank;
+    for (final spec in _activeTrials) {
+      rank = singleCardGimmickRank(spec);
+      if (rank != null) break;
+    }
+    if (rank == null) return;
+
+    final random = Random();
+    final playerOnlyDeck = _activeTrials.any((s) =>
+        s.kind == TrialKind.evens ||
+        s.kind == TrialKind.odds ||
+        s.kind == TrialKind.highs ||
+        s.kind == TrialKind.lows ||
+        s.kind == TrialKind.singleDigits);
+
+    if (playerOnlyDeck) {
+      playerDeck = withExtraRankCopies(playerDeck, rank, random: random);
+      playerPrizeCards = playerDeck.sublist(0, 3);
+      playerHand = playerDeck.sublist(3, 5);
+      playerDrawPile = playerDeck.sublist(5);
+      return;
+    }
+
+    final base = _activeTrials.any((s) => s.kind == TrialKind.xlCards)
+        ? List<String>.from(fullDeck)
+        : _createFullDeck();
+    fullDeck = withExtraRankCopies(base, rank, random: random);
+    playerDeck = fullDeck.sublist(0, 34);
+    opponentDeck = fullDeck.sublist(34, 68);
+    playerPrizeCards = playerDeck.sublist(0, 3);
+    opponentPrizeCards = opponentDeck.sublist(0, 3);
+    playerHand = playerDeck.sublist(3, 5);
+    opponentHand = opponentDeck.sublist(3, 5);
+    playerDrawPile = playerDeck.sublist(5);
+    opponentDrawPile = opponentDeck.sublist(5);
+    if (_againstAi) {
+      opponentActualHand = List.from(opponentHand);
+      opponentActualDrawPile = List.from(opponentDrawPile);
+    }
+  }
+
   void _applyTrialSetup() {
-    final spec = _trial;
-    if (gameMode != 'trials' || spec == null) return;
-    final playerStocks = playerStockCount(spec.kind);
-    final opponentStocks = opponentStockCount(spec.kind);
-    if (playerStocks != null) {
-      playerPrizeCards = playerDeck.sublist(0, playerStocks);
-      playerHand = playerDeck.sublist(playerStocks, playerStocks + 2);
-      playerDrawPile = playerDeck.sublist(playerStocks + 2);
-    }
-    if (opponentStocks != null) {
-      if (opponentPrizeCards.length > opponentStocks) {
-        opponentPrizeCards = opponentPrizeCards.sublist(0, opponentStocks);
-      } else if (opponentPrizeCards.length < opponentStocks) {
-        opponentPrizeCards = opponentDeck.sublist(0, opponentStocks);
-        opponentHand = opponentDeck.sublist(opponentStocks, opponentStocks + 2);
-        opponentDrawPile = opponentDeck.sublist(opponentStocks + 2);
-        if (_againstAi) {
-          opponentActualHand = List.from(opponentHand);
-          opponentActualDrawPile = List.from(opponentDrawPile);
-        }
-      }
-    }
-    final modCount = trialModifierCount(spec.kind);
-    if (modCount != null) {
-      final pool = List<String>.from(trialModifierPool(spec.kind) ?? allModifiers)
-        ..shuffle(Random());
-      playerAvailableModifiers = pool.take(modCount).toList();
-      opponentAvailableModifiers = pool.skip(modCount).take(modCount).toList();
-      playerModifiers = {for (final m in playerAvailableModifiers) m: false};
-      opponentModifiers = {for (final m in opponentAvailableModifiers) m: false};
-    } else if (spec.kind == TrialKind.noModifiers) {
-      playerAvailableModifiers = [];
-      playerModifiers = {};
-    } else if (spec.kind == TrialKind.modifierPoint && spec.modifier != null) {
-      final modifier = spec.modifier!;
-      final charges = scoreWithModCharges(modifier);
-      playerAvailableModifiers = List<String>.filled(charges, modifier);
-      playerModifiers = {modifier: false};
-      _trialModRemaining = charges;
-    }
-    if (spec.kind == TrialKind.evens || spec.kind == TrialKind.odds) {
-      playerDeck = parityDeck(evens: spec.kind == TrialKind.evens, random: Random());
-      playerPrizeCards = playerDeck.sublist(0, 3);
-      playerHand = playerDeck.sublist(3, 5);
-      playerDrawPile = playerDeck.sublist(5);
-    } else if (spec.kind == TrialKind.highs || spec.kind == TrialKind.lows) {
-      playerDeck = spec.kind == TrialKind.highs ? highsDeck(Random()) : lowsDeck(Random());
-      playerPrizeCards = playerDeck.sublist(0, 3);
-      playerHand = playerDeck.sublist(3, 5);
-      playerDrawPile = playerDeck.sublist(5);
-    } else if (spec.kind == TrialKind.singleDigits) {
-      playerDeck = singleDigitsDeck(Random());
-      playerPrizeCards = playerDeck.sublist(0, 3);
-      playerHand = playerDeck.sublist(3, 5);
-      playerDrawPile = playerDeck.sublist(5);
-    } else if (spec.kind == TrialKind.xlCards) {
-      fullDeck = xlCardsDeck(Random());
-      playerDeck = fullDeck.sublist(0, 34);
-      opponentDeck = fullDeck.sublist(34, 68);
-      playerPrizeCards = playerDeck.sublist(0, 3);
-      opponentPrizeCards = opponentDeck.sublist(0, 3);
-      playerHand = playerDeck.sublist(3, 5);
-      opponentHand = opponentDeck.sublist(3, 5);
-      playerDrawPile = playerDeck.sublist(5);
-      opponentDrawPile = opponentDeck.sublist(5);
-      if (_againstAi) {
-        opponentActualHand = List.from(opponentHand);
-        opponentActualDrawPile = List.from(opponentDrawPile);
-      }
-    } else if (spec.kind == TrialKind.binary) {
-      final pair = binaryPairFor(spec.card);
-      if (pair != null) {
-        fullDeck = binaryDeck(pair.$1, pair.$2, Random());
+    final specs = _activeTrials;
+    if (gameMode != 'trials' || specs.isEmpty) return;
+
+    // Deck filters first (they re-deal from a custom deck).
+    for (final spec in specs) {
+      if (spec.kind == TrialKind.evens || spec.kind == TrialKind.odds) {
+        playerDeck = parityDeck(evens: spec.kind == TrialKind.evens, random: Random());
+        playerPrizeCards = playerDeck.sublist(0, 3);
+        playerHand = playerDeck.sublist(3, 5);
+        playerDrawPile = playerDeck.sublist(5);
+      } else if (spec.kind == TrialKind.highs || spec.kind == TrialKind.lows) {
+        playerDeck =
+            spec.kind == TrialKind.highs ? highsDeck(Random()) : lowsDeck(Random());
+        playerPrizeCards = playerDeck.sublist(0, 3);
+        playerHand = playerDeck.sublist(3, 5);
+        playerDrawPile = playerDeck.sublist(5);
+      } else if (spec.kind == TrialKind.singleDigits) {
+        playerDeck = singleDigitsDeck(Random());
+        playerPrizeCards = playerDeck.sublist(0, 3);
+        playerHand = playerDeck.sublist(3, 5);
+        playerDrawPile = playerDeck.sublist(5);
+      } else if (spec.kind == TrialKind.xlCards) {
+        fullDeck = xlCardsDeck(Random());
         playerDeck = fullDeck.sublist(0, 34);
         opponentDeck = fullDeck.sublist(34, 68);
         playerPrizeCards = playerDeck.sublist(0, 3);
@@ -3830,30 +4303,116 @@ void _checkAndUpdateHighScore() {
           opponentActualHand = List.from(opponentHand);
           opponentActualDrawPile = List.from(opponentDrawPile);
         }
-      }
-    }
-    // 3-card hand: deal each side one more card off the top of its draw pile.
-    final handSize = trialHandSize(spec.kind);
-    if (handSize > 2) {
-      playerMaxHandSize = handSize;
-      while (playerHand.length < handSize && playerDrawPile.isNotEmpty) {
-        playerHand.add(playerDrawPile.removeAt(0));
-      }
-      while (opponentHand.length < handSize && opponentDrawPile.isNotEmpty) {
-        opponentHand.add(opponentDrawPile.removeAt(0));
-        if (_againstAi && opponentActualDrawPile.isNotEmpty) {
-          opponentActualHand.add(opponentActualDrawPile.removeAt(0));
+      } else if (spec.kind == TrialKind.binary) {
+        final pair = binaryPairFor(spec.card);
+        if (pair != null) {
+          fullDeck = binaryDeck(pair.$1, pair.$2, Random());
+          playerDeck = fullDeck.sublist(0, 34);
+          opponentDeck = fullDeck.sublist(34, 68);
+          playerPrizeCards = playerDeck.sublist(0, 3);
+          opponentPrizeCards = opponentDeck.sublist(0, 3);
+          playerHand = playerDeck.sublist(3, 5);
+          opponentHand = opponentDeck.sublist(3, 5);
+          playerDrawPile = playerDeck.sublist(5);
+          opponentDrawPile = opponentDeck.sublist(5);
+          if (_againstAi) {
+            opponentActualHand = List.from(opponentHand);
+            opponentActualDrawPile = List.from(opponentDrawPile);
+          }
         }
       }
     }
-    if (usesSharedTrialClock(spec.kind)) {
-      timerSeconds = trialClockSeconds(spec.kind);
+
+    // Card gimmicks: +2 copies of the affected rank so they show up a bit more.
+    _boostCardGimmickRankInDeal();
+
+    // Stocks after decks so prize counts survive a custom deal.
+    for (final spec in specs) {
+      final playerStocks = playerStockCount(spec.kind);
+      final opponentStocks = opponentStockCount(spec.kind);
+      if (playerStocks != null) {
+        playerPrizeCards = playerDeck.sublist(0, playerStocks);
+        playerHand = playerDeck.sublist(playerStocks, playerStocks + 2);
+        playerDrawPile = playerDeck.sublist(playerStocks + 2);
+      }
+      if (opponentStocks != null) {
+        if (opponentPrizeCards.length > opponentStocks) {
+          opponentPrizeCards = opponentPrizeCards.sublist(0, opponentStocks);
+        } else if (opponentPrizeCards.length < opponentStocks) {
+          opponentPrizeCards = opponentDeck.sublist(0, opponentStocks);
+          opponentHand = opponentDeck.sublist(opponentStocks, opponentStocks + 2);
+          opponentDrawPile = opponentDeck.sublist(opponentStocks + 2);
+          if (_againstAi) {
+            opponentActualHand = List.from(opponentHand);
+            opponentActualDrawPile = List.from(opponentDrawPile);
+          }
+        }
+      }
     }
+
+    for (final spec in specs) {
+      final modCount = trialModifierCount(spec.kind);
+      if (modCount != null) {
+        final pool = List<String>.from(trialModifierPool(spec.kind) ?? allModifiers)
+          ..shuffle(Random());
+        playerAvailableModifiers = pool.take(modCount).toList();
+        opponentAvailableModifiers = pool.skip(modCount).take(modCount).toList();
+        playerModifiers = {for (final m in playerAvailableModifiers) m: false};
+        opponentModifiers = {for (final m in opponentAvailableModifiers) m: false};
+      } else if (spec.kind == TrialKind.noModifiers) {
+        playerAvailableModifiers = [];
+        playerModifiers = {};
+      } else if (spec.kind == TrialKind.oneStock) {
+        playerAvailableModifiers = List<String>.filled(3, 'shield');
+        playerModifiers = {'shield': false};
+        _trialModRemaining = 3;
+      } else if (spec.kind == TrialKind.xsMods) {
+        playerAvailableModifiers = List<String>.from(TrialSpec.xsModifiers);
+        playerModifiers = {for (final m in playerAvailableModifiers) m: false};
+      } else if (spec.kind == TrialKind.modifierPoint && spec.modifier != null) {
+        final modifier = spec.modifier!;
+        final charges = scoreWithModCharges(modifier);
+        playerAvailableModifiers = List<String>.filled(charges, modifier);
+        playerModifiers = {modifier: false};
+        _trialModRemaining = charges;
+      }
+    }
+
+    for (final spec in specs) {
+      final handSize = trialHandSize(spec.kind);
+      if (handSize > 2) {
+        playerMaxHandSize = handSize;
+        while (playerHand.length < handSize && playerDrawPile.isNotEmpty) {
+          playerHand.add(playerDrawPile.removeAt(0));
+        }
+        while (opponentHand.length < handSize && opponentDrawPile.isNotEmpty) {
+          opponentHand.add(opponentDrawPile.removeAt(0));
+          if (_againstAi && opponentActualDrawPile.isNotEmpty) {
+            opponentActualHand.add(opponentActualDrawPile.removeAt(0));
+          }
+        }
+      }
+      if (usesSharedTrialClock(spec.kind)) {
+        timerSeconds = trialClockSeconds(spec.kind);
+      }
+    }
+
+  }
+
+  /// Score-with-[mod] and 1-stock Shield share the multi-charge remaining counter.
+  bool _isChargedTrialMod(String modifier) {
+    if (gameMode != 'trials') return false;
+    for (final spec in _activeTrials) {
+      if (spec.kind == TrialKind.modifierPoint && modifier == spec.modifier) {
+        return true;
+      }
+      if (spec.kind == TrialKind.oneStock && modifier == 'shield') return true;
+    }
+    return false;
   }
 
   void _markModifierUsed(String modifier) {
-    final spec = _trial;
-    if (gameMode == 'trials' && spec?.kind == TrialKind.modifierPoint && modifier == spec!.modifier) {
+    if (_isChargedTrialMod(modifier)) {
       if (_trialModRemaining > 0) {
         _trialModRemaining--;
         _trialModUsedThisTurn = true;
@@ -3867,8 +4426,7 @@ void _checkAndUpdateHighScore() {
   bool _modifierShownUsed(int index) {
     if (index < 0 || index >= playerAvailableModifiers.length) return false;
     final name = playerAvailableModifiers[index];
-    final spec = _trial;
-    if (gameMode == 'trials' && spec?.kind == TrialKind.modifierPoint && name == spec!.modifier) {
+    if (_isChargedTrialMod(name)) {
       return index >= _trialModRemaining;
     }
     return playerModifiers[name] ?? false;
@@ -3876,19 +4434,23 @@ void _checkAndUpdateHighScore() {
 
   bool get _trialAllowsMatchingPlay =>
       gameMode == 'trials' &&
-      (_trial?.kind == TrialKind.matchingOnly ||
-          _trial?.kind == TrialKind.finishByMatching);
+      _activeTrials.any((s) =>
+          s.kind == TrialKind.matchingOnly ||
+          s.kind == TrialKind.finishByMatching);
 
   bool _reachesFieldTarget(double result, double target) {
     return reachesFieldTarget(result, target, allowMatch: _trialAllowsMatchingPlay);
   }
 
   bool _trialAllowsPrize(String? modifier, List<String> ops, {FieldPlayRelation? relation}) {
-    return playGrantsTrialPrize(
-      gameMode == 'trials' ? _trial : null,
-      modifier: modifier,
-      ops: ops,
-      relation: relation,
+    if (gameMode != 'trials' || _activeTrials.isEmpty) return true;
+    return _activeTrials.every(
+      (spec) => playGrantsTrialPrize(
+        spec,
+        modifier: modifier,
+        ops: ops,
+        relation: relation,
+      ),
     );
   }
 
@@ -3898,7 +4460,7 @@ void _checkAndUpdateHighScore() {
     List<String> ops,
     String lastFieldCard,
     List<int> aceOverrides, {
-    String? appliedModifier,
+    List<String> appliedModifiers = const [],
     int? lastFieldAceValue,
   }) {
     final values = <double>[];
@@ -3924,17 +4486,7 @@ void _checkAndUpdateHighScore() {
     final lastVal = lastFieldCard == 'a' && lastFieldAceValue != null
         ? cardValue('a', aceOverride: lastFieldAceValue)
         : cardValue(lastFieldCard);
-    if (appliedModifier == '±4') {
-      for (final adj in [result + 4, result - 4]) {
-        final rel = fieldPlayRelation(adj, lastVal);
-        if (rel == FieldPlayRelation.doubled || rel == FieldPlayRelation.halved) {
-          return rel;
-        }
-      }
-      return null;
-    }
-    result = applyModifierValue(result, appliedModifier);
-    return fieldPlayRelation(result, lastVal);
+    return fieldRelationWithModifiers(result, lastVal, appliedModifiers);
   }
 
   void _noteTrialPoint(
@@ -3944,31 +4496,38 @@ void _checkAndUpdateHighScore() {
     List<int> aceValues, {
     List<String> ops = const [],
     FieldPlayRelation? relation,
+    List<String> appliedModifiers = const [],
   }) {
-    final spec = _trial;
-    if (gameMode != 'trials' || spec == null) return;
-    if (spec.kind == TrialKind.modifierPoint && (modifier == spec.modifier || _trialModUsedThisTurn)) {
-      _trialScoredWithMod = true;
-    }
-    if (spec.kind == TrialKind.finalCard) {
-      if (scoringPlayUsesCard(spec, cards, aceValues)) {
-        _trialFinalPlayOk = true;
+    if (gameMode != 'trials' || _activeTrials.isEmpty) return;
+    for (final spec in _activeTrials) {
+      if (spec.kind == TrialKind.modifierPoint &&
+          (appliedModifiers.contains(spec.modifier) ||
+              modifier == spec.modifier ||
+              _trialModUsedThisTurn)) {
+        _trialScoredWithMod = true;
       }
-    } else if (isFinishConditionTrial(spec.kind) && playerPrizeCards.isEmpty) {
-      _trialFinalPlayOk = finishPlaySatisfied(
-        spec,
-        modifier: modifier,
-        ops: ops,
-        relation: relation,
-      );
-    }
-    if (prizesBefore == 3 && playerPrizeCards.length == 2 && spec.kind == TrialKind.finalCard) {
-      _trialEquipPending = true;
+      if (spec.kind == TrialKind.finalCard) {
+        if (scoringPlayUsesCard(spec, cards, aceValues)) {
+          _trialFinalPlayOk = true;
+        }
+      } else if (isFinishConditionTrial(spec.kind) && playerPrizeCards.isEmpty) {
+        _trialFinalPlayOk = finishPlaySatisfied(
+          spec,
+          modifier: appliedModifiers.isNotEmpty ? appliedModifiers.first : modifier,
+          ops: ops,
+          relation: relation,
+        );
+      }
+      if (prizesBefore == 3 &&
+          playerPrizeCards.length == 2 &&
+          spec.kind == TrialKind.finalCard) {
+        _trialEquipPending = true;
+      }
     }
   }
 
   void _equipTrialCard() {
-    final rank = _trial?.card;
+    final rank = _trialWhere((s) => s.kind == TrialKind.finalCard)?.card;
     if (rank == null || gameMode != 'trials') return;
     if (playerHand.contains(rank)) return;
     final fromDraw = playerDrawPile.indexOf(rank);
@@ -3983,9 +4542,8 @@ void _checkAndUpdateHighScore() {
   /// After 1st/2nd Downscale point, next draw is high; after Upscale, next draw is low.
   /// Only reorders an existing matching card — never invents one.
   void _biasSizeTrialNextDraw(int prizesBefore) {
-    final spec = _trial;
+    final spec = _trialWhere((s) => s.kind == TrialKind.modifierPoint);
     if (gameMode != 'trials' || spec == null) return;
-    if (spec.kind != TrialKind.modifierPoint) return;
     if (!shouldBiasSizeTrialDraw(prizesBefore)) return;
 
     final bool Function(String) want;
@@ -4015,6 +4573,47 @@ void _checkAndUpdateHighScore() {
   void applyCharmBonusForTest(List<String> cards, bool forPlayer) =>
       _applyCharmBonus(cards, forPlayer: forPlayer);
 
+  @visibleForTesting
+  Future<void> handleSwipeUpModifierForTest(String modifierType, {int? index}) =>
+      _handleSwipeUpModifier(modifierType, index: index);
+
+  @visibleForTesting
+  Future<void> handleWingedMulliganForTest(int index) =>
+      _handleWingedCardMulligan(index);
+
+  @visibleForTesting
+  Future<void> handleArcadeCardShuffleForTest(int index) async =>
+      _handleArcadeCardShuffle(index);
+
+  @visibleForTesting
+  bool cardIsWingedForTest(String card) => _cardIsWinged(card);
+
+  @visibleForTesting
+  bool opponentWingedMulliganAtForTest(int index) =>
+      _opponentWingedMulliganAt(index);
+
+  @visibleForTesting
+  List<Map<String, dynamic>> aiCollectValidPlaysForTest([String? modifier]) =>
+      _aiCollectValidPlays(modifier);
+
+  @visibleForTesting
+  List<Map<String, dynamic>> aiPreparePlaysWithWingedForTest(
+          [String? modifier]) =>
+      _aiPreparePlaysWithWinged(modifier);
+
+  @visibleForTesting
+  Color get playSelectionBorderForTest => _playSelectionBorder;
+
+  @visibleForTesting
+  Color get playModifierSelectedBorderForTest => _playModifierSelectedBorder;
+
+  @visibleForTesting
+  bool tryAwardOpponentPrizeForTest({List<String>? charmCards}) =>
+      _tryAwardOpponentPrize(charmCards: charmCards);
+
+  @visibleForTesting
+  bool get shieldBlocksOpponentPointForTest => _shieldBlocksOpponentPoint;
+
   /// Hexed (trial or Lucky Mode): playing the cursed card without a successful
   /// double/half hands the OTHER side a point (one of their prize cards is
   /// removed), for the player and the opponent alike. If that was their last
@@ -4029,11 +4628,9 @@ void _checkAndUpdateHighScore() {
     victimGains.removeLast();
     HapticFeedback.heavyImpact();
     if (gameMode == 'human') {
+      // Tag stays on the Firebase move for opponent SFX; stripped from dialogue.
       _luckyTag = 'Hexed!';
       _pendingOpponentPrizePenalty++;
-    } else {
-      activityLog.add('Hexed!');
-      activityLogColor = forPlayer ? Colors.redAccent : Colors.greenAccent;
     }
     // Same cue as a normal point, but not on the final prize card (the win/loss
     // sound covers that). Keep playerValidPlaysCount in step so 4-stock games
@@ -4070,22 +4667,24 @@ void _checkAndUpdateHighScore() {
     if (prizes.isEmpty) return;
     prizes.removeLast();
     if (gameMode == 'human') {
+      // Tag stays on the Firebase move for opponent SFX; stripped from dialogue.
       _luckyTag = 'Charmed!';
-    } else {
-      activityLog.add('Charmed!');
-      activityLogColor = forPlayer ? Colors.greenAccent : Colors.redAccent;
     }
   }
   bool _trialObjectiveMet() {
-    final spec = _trial;
-    if (spec == null) return true;
-    return trialObjectiveMet(spec, scoredWithMod: _trialScoredWithMod, finalPlayOk: _trialFinalPlayOk);
+    if (_activeTrials.isEmpty) return true;
+    return _activeTrials.every(
+      (spec) => trialObjectiveMet(
+        spec,
+        scoredWithMod: _trialScoredWithMod,
+        finalPlayOk: _trialFinalPlayOk,
+      ),
+    );
   }
 
   /// The trial label with any card value deep purple and any mod value deep
   /// orange; the rest inherits the surrounding text style.
-  TextSpan _trialLabelSpan() {
-    final spec = _trial;
+  TextSpan _trialLabelSpanFor(TrialSpec? spec) {
     final parts = spec?.labelParts;
     if (spec == null || parts == null) return TextSpan(text: spec?.label ?? '');
     return TextSpan(children: [
@@ -4097,18 +4696,44 @@ void _checkAndUpdateHighScore() {
     ]);
   }
 
+  TextSpan _trialLabelSpan({bool plusSeparator = false}) {
+    final specs = _activeTrials;
+    if (specs.isEmpty) return const TextSpan(text: '');
+    if (specs.length == 1) return _trialLabelSpanFor(specs.first);
+    final sep = plusSeparator
+        ? TextSpan(
+            text: '\n+\n',
+            style: TextStyle(
+              color: GameVisuals.isTactile
+                  ? TactilePalette.ink.withValues(alpha: 0.4)
+                  : Colors.white54,
+              fontWeight: FontWeight.w700,
+            ),
+          )
+        : const TextSpan(text: '\n');
+    return TextSpan(children: [
+      for (var i = 0; i < specs.length; i++) ...[
+        if (i > 0) sep,
+        _trialLabelSpanFor(specs[i]),
+      ],
+    ]);
+  }
+
   Widget _buildTrialsBriefing(bool isMobile) {
-    final label = _trial?.label ?? '';
+    final multi = _activeTrials.length > 1;
+    final triple = _activeTrials.length >= 3;
     final body = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         Text.rich(
-          _trialLabelSpan(),
+          _trialLabelSpan(plusSeparator: multi),
           textAlign: TextAlign.center,
           style: TextStyle(
             fontFamily: GameVisuals.fontFamily,
-            fontSize: isMobile ? 28 : 34,
-            height: 1.05,
+            fontSize: isMobile
+                ? (triple ? 20 : (multi ? 24 : 28))
+                : (triple ? 24 : (multi ? 28 : 34)),
+            height: multi ? 1.25 : 1.05,
             fontWeight: FontWeight.w800,
             color: TactilePalette.ink,
           ),
@@ -4259,7 +4884,7 @@ void _checkAndUpdateHighScore() {
         ];
       case 'playmats':
         columns = 3;
-        aspect = kTactileCardAspect;
+        aspect = kTactilePlaymatPreviewAspect;
         tiles = [
           for (var i = 0; i < GameVisuals.playmatRecolors.length; i++)
             GestureDetector(
@@ -4294,14 +4919,14 @@ void _checkAndUpdateHighScore() {
                           ),
                       ],
                     )
-                  : const TactileLockedFace(),
+                  : const TactileLockedFace(aspect: kTactilePlaymatPreviewAspect),
             ),
         ];
       case 'mods':
         columns = 5;
         aspect = modAspect;
         tiles = [
-          for (final modifier in TrialSpec.modifiers)
+          for (final modifier in TrialSpec.unlockModifiers)
             _unlockChoice(
               id: 'mod:$modifier',
               tileKey: ValueKey('unlock-mod-$modifier'),
@@ -4344,7 +4969,8 @@ void _checkAndUpdateHighScore() {
   String _cardTrialName(String rank) =>
       rank == 'a' ? 'Score with 1 or 14' : 'Score with ${cardLabel(rank, null)}';
 
-  String _modTrialName(String modifier) => 'Score with ${modifierLabel(modifier)}';
+  String _modTrialName(String modifier) =>
+      modifier == 'shield' ? '1 stock' : 'Score with ${modifierLabel(modifier)}';
 
   List<({String name, String asset, String requirement, bool unlocked})> get _cardbackUnlocks => [
         for (final option in kCardbackOptions)
@@ -4451,6 +5077,20 @@ void _checkAndUpdateHighScore() {
 
   /// Rolls a fresh trial for a new run, avoiding the one already on screen.
   void _rerollTrial() {
+    if (_doubledTrialsMode) {
+      // Dice always starts a fresh run (round 1) — pair, not the every-5th triple.
+      final current = {_trial?.label, _trialB?.label, _trialC?.label};
+      var pair = TrialSpec.roll2x(Random(), openingRun: true);
+      for (var i = 0;
+          i < 12 &&
+              current.contains(pair.$1.label) &&
+              current.contains(pair.$2.label);
+          i++) {
+        pair = TrialSpec.roll2x(Random(), openingRun: true);
+      }
+      loadTrial(pair.$1, extra: pair.$2, streak: 0);
+      return;
+    }
     final current = _trial?.label;
     var spec = TrialSpec.roll(Random(), openingRun: true);
     for (var i = 0; i < 12 && spec.label == current; i++) {
@@ -4506,6 +5146,8 @@ void _checkAndUpdateHighScore() {
   }
 
   Widget _buildTrialChip() {
+    final multi = _activeTrials.length > 1;
+    final triple = _activeTrials.length >= 3;
     final chip = TactilePanel(
       key: const ValueKey('tactile-trial-chip'),
       radius: 16,
@@ -4519,14 +5161,16 @@ void _checkAndUpdateHighScore() {
       curve: Curves.easeOut,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 148),
+        constraints: BoxConstraints(
+          maxWidth: triple ? 188 : (multi ? 168 : 148),
+        ),
         child: Text.rich(
           _trialLabelSpan(),
           textAlign: TextAlign.center,
-          style: const TextStyle(
+          style: TextStyle(
             fontFamily: GameVisuals.fontFamily,
-            fontSize: 13,
-            height: 1.05,
+            fontSize: triple ? 11 : (multi ? 12 : 13),
+            height: multi ? 1.25 : 1.05,
             fontWeight: FontWeight.w800,
             color: TactilePalette.ink,
           ),
@@ -4637,21 +5281,39 @@ void _checkAndUpdateHighScore() {
     return true;
   }
 
-  void safeDrawCards(List<String> hand, List<String> drawPile, int targetSize) {
+  void safeDrawCards(List<String> hand, List<String> drawPile, int targetSize,
+      {bool forPlayer = true}) {
+    final tags = forPlayer ? playerArcadeGimmicks : opponentArcadeGimmicks;
     while (hand.length < targetSize) {
       if (drawPile.isNotEmpty) {
         try {
-          hand.add(drawPile.removeAt(0));
+          final base = drawPile.removeAt(0);
+          if (gameMode == 'arcade' && _tripledArcadeMode) {
+            _appendArcadeDealt(hand, tags, base);
+          } else {
+            hand.add(base);
+            if (gameMode == 'arcade') tags.add({});
+          }
         } catch (e) {
           break;
         }
       } else if (gameMode == 'arcade') {
         // Bottomless arcade deck: generate a random card from a fresh full deck
         final full = _createFullDeck();
-        hand.add(full[Random().nextInt(full.length)]);
+        final base = full[Random().nextInt(full.length)];
+        if (_tripledArcadeMode) {
+          _appendArcadeDealt(hand, tags, base);
+        } else {
+          hand.add(base);
+          tags.add({});
+        }
       } else {
         break;
       }
+    }
+    // Keep tag lists aligned if a non-arcade path left them short.
+    while (gameMode == 'arcade' && tags.length < hand.length) {
+      tags.add({});
     }
   }
 
@@ -4686,6 +5348,14 @@ void _checkAndUpdateHighScore() {
     
     // First-clear trial chip: subtle horizontal shake while the pill fills.
     _trialFirstClearShakeController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 320),
+    );
+    _trials2xShakeController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 320),
+    );
+    _arcade3xShakeController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 320),
     );
@@ -4817,6 +5487,8 @@ void _checkAndUpdateHighScore() {
     _scoreShakeController.dispose();
     _mulliganShakeController.dispose();
     _trialFirstClearShakeController.dispose();
+    _trials2xShakeController.dispose();
+    _arcade3xShakeController.dispose();
     turnTimer?.cancel();
     _openingDealGate?.cancel();
     gameSubscription?.cancel();
@@ -4832,6 +5504,10 @@ void _checkAndUpdateHighScore() {
     HexedCard.rank = null;
     CharmedCard.rank = null;
     ChaoticCard.rank = null;
+    RushedCard.rank = null;
+    RushedCard.allOdds = false;
+    WingedCard.rank = null;
+    WingedCard.allEvens = false;
     _stopChaoticTimer();
     super.dispose();
   }
@@ -5120,6 +5796,7 @@ Widget buildHighScore({required bool isMobile}) {
         // Put current hand back into draw pile
         playerDrawPile.addAll(playerHand);
         playerHand.clear();
+        playerArcadeGimmicks.clear();
 
         // Shuffle draw pile
         playerDrawPile.shuffle(Random());
@@ -5129,6 +5806,7 @@ Widget buildHighScore({required bool isMobile}) {
 
         // Clear any current selections
         clearSelections();
+        _clearActiveModifierSelection();
 
         // Add to activity log
         activityLog.add('You mulliganed');
@@ -5150,6 +5828,7 @@ Widget buildHighScore({required bool isMobile}) {
         _isMulliganAnimating = false;
         _shufflingCardIndex = null; // Clear the shuffling card index
       });
+      _clampTimerForRushedHand();
 
       // Update Firebase if in multiplayer
       if (gameMode == 'human') {
@@ -5181,8 +5860,11 @@ Widget buildHighScore({required bool isMobile}) {
     }
   }
 
-  double applyValueModifiers(double baseValue) =>
-      applyModifierValue(baseValue, activePlayerModifier);
+  double applyValueModifiers(double baseValue) {
+    final mods = _selectedPlayModifiers();
+    if (mods.isEmpty) return baseValue;
+    return applyModifierStack(baseValue, mods);
+  }
 
   String _createPlayDescription(
       List<String> playedCards, List<String> ops, List<int> aceOverrides) {
@@ -5208,12 +5890,27 @@ Widget buildHighScore({required bool isMobile}) {
   }
 
   bool _hasModifierCharge(String modifier) {
-    if (gameMode == 'trials' &&
-        _trial?.kind == TrialKind.modifierPoint &&
-        _trial!.modifier == modifier) {
+    if (_isChargedTrialMod(modifier)) {
       return _trialModRemaining > 0;
     }
     return !(playerModifiers[modifier] ?? true);
+  }
+
+  /// Opponent scores a point unless an active Shield blocks it for this turn.
+  /// Returns true when a prize card was actually taken.
+  bool _tryAwardOpponentPrize({List<String>? charmCards}) {
+    if (opponentPrizeCards.isEmpty) return false;
+    if (_shieldBlocksOpponentPoint) {
+      _shieldBlocksOpponentPoint = false;
+      activityLog.add('Shield!');
+      activityLogColor = Colors.lightBlueAccent;
+      return false;
+    }
+    opponentPrizeCards.removeLast();
+    if (charmCards != null) {
+      _applyCharmBonus(charmCards, forPlayer: false);
+    }
+    return true;
   }
 
   void _useCopycatModifier() {
@@ -5234,6 +5931,7 @@ Widget buildHighScore({required bool isMobile}) {
       activityLog.add('Copycat copied $copied');
       activityLogColor = Colors.blueAccent;
     });
+    _clampTimerForRushedHand();
     playModifierSound();
   }
 
@@ -5292,6 +5990,7 @@ Widget buildHighScore({required bool isMobile}) {
         activityLog.add('You drew an extra card');
         activityLogColor = Colors.blueAccent;
       });
+      _clampTimerForRushedHand();
 
       // Update Firebase if in multiplayer - ENHANCE THIS
       if (gameMode == 'human') {
@@ -5395,7 +6094,7 @@ Widget buildHighScore({required bool isMobile}) {
     }
   }
 
-  void _useModifier(String modifierType) {
+  void _useModifier(String modifierType, {int? index}) {
     if (modifierType == 'mulligan') {
       useMulliganModifier();
     } else if (modifierType == 'copycat') {
@@ -5404,8 +6103,8 @@ Widget buildHighScore({required bool isMobile}) {
       _useDownscaleModifier();
     } else if (modifierType == 'upscale') {
       _useUpscaleModifier();
-    } else if (isValueModifier(modifierType)) {
-      _selectValueModifier(modifierType);
+    } else if (isAttachableModifier(modifierType)) {
+      _selectValueModifier(modifierType, index: index);
     } else if (modifierType == 'draw1') {
       _useDrawModifier();
     } else if (modifierType == 'rewind') {
@@ -5413,8 +6112,9 @@ Widget buildHighScore({required bool isMobile}) {
     }
   }
 
-void _handleSwipeUpModifier(String modifierType) async {
+Future<void> _handleSwipeUpModifier(String modifierType, {int? index}) async {
   if (!isPlayerTurn || gameOver || selectedIndices.isEmpty) return;
+  if (!_canActivateModifier(modifierType)) return;
   
   // Add Firebase turn validation for multiplayer
   if (gameMode == 'human' && roomCode != null) {
@@ -5438,66 +6138,48 @@ void _handleSwipeUpModifier(String modifierType) async {
   // Handle instant-use modifiers (mulligan, draw1, rewind, copycat, size)
   if (['mulligan', 'draw1', 'rewind', 'copycat', 'downscale', 'upscale']
       .contains(modifierType)) {
-    _useModifier(modifierType);
+    _useModifier(modifierType, index: index);
     return;
   }
 
-  // For calculation modifiers, select it and immediately play
-  if (isValueModifier(modifierType)) {
-    HapticFeedback.lightImpact();
-    
-    setState(() {
-      activePlayerModifier = modifierType;
-      showModifierSelection = true;
-    });
-    
-    // Add to activity log
-    activityLog.add('Selected $modifierType mod');
-    activityLogColor = Colors.blueAccent;
-    
-    playModifierSound();
-    
-    // Small delay for visual feedback, then auto-play
-    await Future.delayed(const Duration(milliseconds: 30));
-    
-    // Auto-play the selected cards with modifier
+  // Attachable mods (value + Shield): swipe selects then submits the play.
+  if (isAttachableModifier(modifierType)) {
+    _selectValueModifier(modifierType, index: index);
     await playSelectedCards();
   }
 }
 
-  void _selectValueModifier(String modifierType) {
-    if (!playerModifiers[modifierType]! && isPlayerTurn && !gameOver) {
-      HapticFeedback.lightImpact();
+  void _selectValueModifier(String modifierType, {int? index}) {
+    if (!_canActivateModifier(modifierType)) return;
+    HapticFeedback.lightImpact();
 
-      setState(() {
-        // Toggle the modifier selection
-        if (activePlayerModifier == modifierType) {
-          // Deselect if already selected
-          activePlayerModifier = null;
-          showModifierSelection = false;
-        } else {
-          // Select this modifier
-          activePlayerModifier = modifierType;
-          showModifierSelection = true;
-        }
-      });
-
-      // Add to activity log
-      if (activePlayerModifier == modifierType) {
-        activityLog.add('Selected $modifierType mod');
-        activityLogColor = Colors.blueAccent;
+    var selected = false;
+    setState(() {
+      final sameSlot = activePlayerModifier == modifierType &&
+          (index == null || activePlayerModifierIndex == index);
+      if (sameSlot) {
+        _clearActiveModifierSelection();
       } else {
-        activityLog.add('Mod deselected');
-        activityLogColor = Colors.white;
+        activePlayerModifier = modifierType;
+        activePlayerModifierIndex = index;
+        showModifierSelection = true;
+        selected = true;
       }
+    });
 
-      // Update Firebase if in multiplayer
-      if (gameMode == 'human') {
-        _updateFirebaseModifierState();
-      }
-
-      playModifierSound();
+    if (selected) {
+      activityLog.add('Selected $modifierType mod');
+      activityLogColor = Colors.blueAccent;
+    } else {
+      activityLog.add('Mod deselected');
+      activityLogColor = Colors.white;
     }
+
+    if (gameMode == 'human') {
+      _updateFirebaseModifierState();
+    }
+
+    playModifierSound();
   }
 
   Future<void> _updateFirebaseModifierState() async {
@@ -5560,6 +6242,7 @@ void _handleSwipeUpModifier(String modifierType) async {
       selectedIndices.clear();
       selectedOps.clear();
       activePlayerModifier = null;
+      activePlayerModifierIndex = null;
       showModifierSelection = false;
       _tutorialTapSequence = 0;
       _swipingCardIndex = null;
@@ -5747,8 +6430,25 @@ void _handleSwipeUpModifier(String modifierType) async {
     _setupGame(rotateBackground: false);
   }
 
+  void _closeSettings() {
+    setState(() {
+      showSettings = false;
+      _settingsPane = _SettingsPane.main;
+    });
+  }
+
+  void _openSettings() {
+    setState(() {
+      _settingsPane = _SettingsPane.main;
+      showSettings = true;
+    });
+  }
+
   void startTutorialFromSettings() {
-    setState(() => showSettings = false);
+    setState(() {
+      showSettings = false;
+      _settingsPane = _SettingsPane.main;
+    });
     _initializeTutorial();
   }
 
@@ -5794,15 +6494,40 @@ void _handleSwipeUpModifier(String modifierType) async {
 
   // Reset arcade mode state for a new run
   void _resetArcadeState() {
+    playerArcadeGimmicks = [];
+    opponentArcadeGimmicks = [];
     arcadeScore = 0;
     arcadeHighestStreak = 0;
     arcadeValidPlaysCount = 0;
     arcadeSurvivalTime = 0;
+    _arcadeSurvivalMs = 0;
     consecutivePlayerWins = 0;
     consecutiveOpponentWins = 0;
     hasShuffledThisTurn = false;
+    _arcadeOneSecondMissStreak = 0;
     print('DEBUG _resetArcadeState: consecutivePlayerWins reset to $consecutivePlayerWins');
   }
+
+  /// At 1s, dumping non-scoring plays pauses the clock and grants a fresh tick.
+  /// Three of those in a row ends the run so players can't stall forever.
+  /// Returns true when this call forced game over.
+  bool _noteArcadeOneSecondOutcome({required bool scored}) {
+    if (gameMode != 'arcade' || gameOver) return false;
+    if (scored || timerSeconds != 1) {
+      _arcadeOneSecondMissStreak = 0;
+      return false;
+    }
+    _arcadeOneSecondMissStreak++;
+    if (_arcadeOneSecondMissStreak < 3) return false;
+    _arcadeOneSecondMissStreak = 0;
+    turnTimer?.cancel();
+    setState(() => timerSeconds = 0);
+    _handleArcadeGameOver();
+    return true;
+  }
+
+  @visibleForTesting
+  int get arcadeOneSecondMissStreakForTest => _arcadeOneSecondMissStreak;
 
   // Start arcade mode
   void _startArcadeMode() {
@@ -5812,6 +6537,7 @@ void _handleSwipeUpModifier(String modifierType) async {
     // Ensure any lingering selections or active modifiers are cleared
     clearSelections();
     activePlayerModifier = null;
+    activePlayerModifierIndex = null;
     showModifierSelection = false;
 
     setState(() {
@@ -5903,26 +6629,27 @@ void _handleSwipeUpModifier(String modifierType) async {
   }
 
   // Calculate and add points for a valid play
-  void _awardArcadePoints() {
-    // Points = 100 + (100 * streak * 0.5)
+  void _awardArcadePoints({bool charmed = false}) {
+    // Points = 100 + (100 * streak * 0.5); Charmed doubles the award.
     int basePoints = 100;
     double streakMultiplier = consecutivePlayerWins * 0.5;
     int pointsAwarded = (basePoints + (basePoints * streakMultiplier)).round();
+    if (charmed) pointsAwarded *= 2;
     
     setState(() {
       arcadeScore += pointsAwarded;
       arcadeValidPlaysCount++;
-      
-      // Update highest streak if current streak is higher
-      if (consecutivePlayerWins > arcadeHighestStreak) {
-        arcadeHighestStreak = consecutivePlayerWins;
-      }
     });
     if (arcadeScore >= 5000) _unlockPlaymatsIfNeeded();
   }
 
   // Adjust arcade timer based on who won the round
-  void _adjustArcadeTimer({required bool playerWon, int cardsUsed = 1, String? usedModifier}) {
+  void _adjustArcadeTimer({
+    required bool playerWon,
+    int cardsUsed = 1,
+    String? usedModifier,
+    bool charmed = false,
+  }) {
     if (gameMode != 'arcade') return;
     
     if (playerWon) {
@@ -5936,11 +6663,18 @@ void _handleSwipeUpModifier(String modifierType) async {
       if (usedModifier != null) {
         timeToAdd += 1;
       }
+      // Charmed: double the time bonus (mirrors the double-point prize).
+      if (charmed) {
+        timeToAdd *= 2;
+      }
       print('      [_adjustArcadeTimer] Before increment: consecutivePlayerWins = $consecutivePlayerWins, timeToAdd = $timeToAdd');
       setState(() {
         timerSeconds = (timerSeconds + timeToAdd).clamp(0, 60); // Cap at 60s
         consecutivePlayerWins++;
         consecutiveOpponentWins = 0; // Reset opponent streak
+        if (consecutivePlayerWins > arcadeHighestStreak) {
+          arcadeHighestStreak = consecutivePlayerWins;
+        }
         print('      [_adjustArcadeTimer] After increment in setState: consecutivePlayerWins = $consecutivePlayerWins');
       });
       // Trigger floating text animation for player time gain
@@ -6129,9 +6863,89 @@ void _handleSwipeUpModifier(String modifierType) async {
     }
   }
 
+  /// Winged: swipe down on a winged hand card to mulligan it for a random
+  /// card from the draw pile (the mulliganed card goes back into the pile).
+  /// Unlimited uses during a turn — no once-per-turn latch.
+  Future<void> _handleWingedCardMulligan(int index) async {
+    if (!isPlayerTurn || gameOver) return;
+    if (index < 0 || index >= playerHand.length) return;
+    if (!_handIndexIsWinged(index, forPlayer: true)) return;
+    if (playerDrawPile.isEmpty && gameMode != 'arcade') {
+      setState(() {
+        message = 'Draw pile empty!';
+        _swipingCardIndex = null;
+        _swipeTiltAmount = 0.0;
+      });
+      return;
+    }
+
+    HapticFeedback.lightImpact();
+    final rng = Random();
+    final epoch = ++_wingedMulliganEpoch;
+    setState(() {
+      _isMulliganAnimating = true;
+      _shufflingCardIndex = index;
+      // Clear swipe latch immediately so the next swipe-down can re-arm.
+      _swipingCardIndex = null;
+      _swipeTiltAmount = 0.0;
+      selectedIndices.remove(index);
+      selectedOps.clear();
+      _aceValueFromHandSwipe.remove(index);
+
+      // Draw a replacement first, then return the mulliganed card — so the
+      // player always gets a different card when the pile has anything else.
+      final card = playerHand.removeAt(index);
+      if (index < playerArcadeGimmicks.length) {
+        playerArcadeGimmicks.removeAt(index);
+      }
+      final String base;
+      if (playerDrawPile.isNotEmpty) {
+        base = playerDrawPile.removeAt(rng.nextInt(playerDrawPile.length));
+      } else {
+        final full = _createFullDeck();
+        base = full[rng.nextInt(full.length)];
+      }
+      playerDrawPile.insert(rng.nextInt(playerDrawPile.length + 1), card);
+      _insertArcadeHandAt(playerHand, playerArcadeGimmicks, index, base);
+
+      activityLog.add('Winged mulligan!');
+      activityLogColor = Colors.lightBlueAccent;
+    });
+
+    // Shake briefly without awaiting — widget tests hang on Future.delayed.
+    try {
+      _mulliganShakeController.repeat(reverse: true);
+    } catch (_) {}
+    Future<void>.delayed(const Duration(milliseconds: 200), () {
+      if (!mounted || epoch != _wingedMulliganEpoch) return;
+      try {
+        _mulliganShakeController.stop();
+        _mulliganShakeController.reset();
+      } catch (_) {}
+      setState(() {
+        _isMulliganAnimating = false;
+        _shufflingCardIndex = null;
+        _swipingCardIndex = null;
+        _swipeTiltAmount = 0.0;
+      });
+    });
+    _clampTimerForRushedHand();
+
+    if (gameMode == 'human') {
+      await _updateFirebaseMulliganState();
+    }
+  }
+
   // Handle arcade mode card shuffle (swipe down on card)
   void _handleArcadeCardShuffle(int index) async {
     if (gameMode != 'arcade' || !isPlayerTurn || gameOver) return;
+    if (index < 0 || index >= playerHand.length) return;
+    // Winged cards always use the unlimited winged mulligan, never the
+    // once-per-turn Arcade shuffle latch.
+    if (_handIndexIsWinged(index, forPlayer: true)) {
+      await _handleWingedCardMulligan(index);
+      return;
+    }
     if (hasShuffledThisTurn) {
       setState(() {
         message = "Already shuffled this turn!";
@@ -6144,47 +6958,59 @@ void _handleSwipeUpModifier(String modifierType) async {
       });
       return;
     }
-    if (index < 0 || index >= playerHand.length) return;
     
     HapticFeedback.lightImpact();
-    
+    final epoch = ++_wingedMulliganEpoch;
+
     // Shuffle the card immediately and start shake animation
     setState(() {
       _isMulliganAnimating = true;
       _shufflingCardIndex = index; // Track which card is being shuffled
-      
+      _swipingCardIndex = null;
+      _swipeTiltAmount = 0.0;
+
       // Remove the card from hand and add to end of draw pile
       String cardToShuffle = playerHand.removeAt(index);
+      if (index < playerArcadeGimmicks.length) {
+        playerArcadeGimmicks.removeAt(index);
+      }
       playerDrawPile.add(cardToShuffle);
-      
+
       // Draw a new card: in arcade mode use a random card (bottomless deck),
       // otherwise draw from the draw pile as usual.
       if (gameMode == 'arcade') {
         final full = _createFullDeck();
-        playerHand.insert(index, full[Random().nextInt(full.length)]);
+        _insertArcadeHandAt(
+          playerHand,
+          playerArcadeGimmicks,
+          index,
+          full[Random().nextInt(full.length)],
+        );
       } else if (playerDrawPile.isNotEmpty) {
         playerHand.insert(index, playerDrawPile.removeAt(0));
       }
-      
+
       hasShuffledThisTurn = true;
       activityLog.add('Shuffled a card!');
       activityLogColor = Colors.orangeAccent;
     });
 
-    // Start shake animation
-    _mulliganShakeController.repeat(reverse: true);
-
-    // Wait for shake animation to play (200ms duration)
-    await Future.delayed(const Duration(milliseconds: 200));
-
-    // Stop shake animation
-    _mulliganShakeController.stop();
-    _mulliganShakeController.reset();
-
-    setState(() {
-      // End animation state
-      _isMulliganAnimating = false;
-      _shufflingCardIndex = null; // Clear the shuffling card index
+    // Shake briefly without awaiting — widget tests hang on Future.delayed.
+    try {
+      _mulliganShakeController.repeat(reverse: true);
+    } catch (_) {}
+    Future<void>.delayed(const Duration(milliseconds: 200), () {
+      if (!mounted || epoch != _wingedMulliganEpoch) return;
+      try {
+        _mulliganShakeController.stop();
+        _mulliganShakeController.reset();
+      } catch (_) {}
+      setState(() {
+        _isMulliganAnimating = false;
+        _shufflingCardIndex = null;
+        _swipingCardIndex = null;
+        _swipeTiltAmount = 0.0;
+      });
     });
   }
 
@@ -6246,8 +7072,17 @@ void _handleSwipeUpModifier(String modifierType) async {
       playerPrizeCards = [];
       opponentPrizeCards = [];
 
-      playerHand = playerDeck.sublist(0, 2);
-      opponentHand = opponentDeck.sublist(0, 2);
+      playerHand = [];
+      opponentHand = [];
+      opponentActualHand = [];
+      playerArcadeGimmicks = [];
+      opponentArcadeGimmicks = [];
+      for (final base in playerDeck.sublist(0, 2)) {
+        _appendArcadeDealt(playerHand, playerArcadeGimmicks, base);
+      }
+      for (final base in opponentDeck.sublist(0, 2)) {
+        _appendArcadeDealt(opponentHand, opponentArcadeGimmicks, base);
+      }
       opponentActualHand = List.from(opponentHand);
 
       playerDrawPile = playerDeck.sublist(2);
@@ -6270,6 +7105,7 @@ void _handleSwipeUpModifier(String modifierType) async {
       // Assign random modifiers
       _assignRandomModifiers();
       activePlayerModifier = null;
+      activePlayerModifierIndex = null;
       showModifierSelection = false;
 
       field = [];
@@ -6516,6 +7352,7 @@ void _handleSwipeUpModifier(String modifierType) async {
       _assignRandomModifiers();
 
       activePlayerModifier = null;
+      activePlayerModifierIndex = null;
       showModifierSelection = false;
 
       _resetGameState();
@@ -6556,23 +7393,55 @@ void _handleSwipeUpModifier(String modifierType) async {
     return binaryFaceAt(card, secs);
   }
 
-  List<String> _resolveBinaryCards(List<String> cards) =>
-      cards.map(_resolveHandCardForPlay).toList();
+  List<String> _resolveBinaryCards(List<String> cards, {List<int>? handIndices}) {
+    if (handIndices == null || handIndices.length != cards.length) {
+      return cards.map(_resolveHandCardForPlay).toList();
+    }
+    return [
+      for (var i = 0; i < cards.length; i++)
+        _resolveHandCardForPlay(cards[i], handIndex: handIndices[i]),
+    ];
+  }
 
-  String _resolveHandCardForPlay(String card) {
+  String _resolveHandCardForPlay(String card, {int? handIndex}) {
     if (isBinaryCard(card)) return _binaryResolvedFace(card);
     if (_climbAppliesTo(card)) return _climbResolvedFace(card);
-    if (_chaoticAppliesTo(card)) return _chaoticResolvedFace(card);
+    if (_chaoticAppliesTo(card, handIndex: handIndex)) {
+      return _chaoticResolvedFace(card);
+    }
     return card;
   }
 
+  TrialKind? get _climbTrialKind {
+    if (gameMode != 'trials') return null;
+    for (final spec in _activeTrials) {
+      if (isClimbTrial(spec.kind)) return spec.kind;
+    }
+    return null;
+  }
+
+  bool get _trialsUseSharedClock =>
+      gameMode == 'trials' &&
+      _activeTrials.any((s) => usesSharedTrialClock(s.kind));
+
+  /// Shared countdown, else turn-clock trial, else primary trial kind.
+  TrialKind? get _timerTrialKind {
+    for (final spec in _activeTrials) {
+      if (usesSharedTrialClock(spec.kind)) return spec.kind;
+    }
+    for (final spec in _activeTrials) {
+      if (trialAxes(spec.kind).contains(TrialAxis.turnClock)) return spec.kind;
+    }
+    return _trial?.kind;
+  }
+
   bool _climbAppliesTo(String card) {
-    final kind = gameMode == 'trials' ? _trial?.kind : null;
+    final kind = _climbTrialKind;
     return kind != null && climbCardAffected(card, kind);
   }
 
   String _climbResolvedFace(String card) {
-    final kind = _trial?.kind;
+    final kind = _climbTrialKind;
     if (kind == null || !isClimbTrial(kind)) return card;
     // Reset to printed base whenever the player's timer is not running.
     final elapsed = isPlayerTurn
@@ -6581,8 +7450,18 @@ void _handleSwipeUpModifier(String modifierType) async {
     return climbFaceAt(card, kind, elapsed);
   }
 
-  bool _chaoticAppliesTo(String card) =>
-      isChaoticRankCard(card, _activeChaoticRank);
+  bool _chaoticAppliesTo(String card, {int? handIndex, bool forPlayer = true}) {
+    if (handIndex != null &&
+        _tripledArcadeMode &&
+        gameMode == 'arcade' &&
+        (forPlayer
+                ? _playerArcadeTagsAt(handIndex)
+                : _opponentArcadeTagsAt(handIndex))
+            .contains(ArcadeGimmick.chaotic)) {
+      return true;
+    }
+    return isChaoticRankCard(card, _activeChaoticRank);
+  }
 
   /// Printed face off-turn; cycling face while the player acts.
   String _chaoticResolvedFace(String card) {
@@ -6597,8 +7476,9 @@ void _handleSwipeUpModifier(String modifierType) async {
 
   /// Run the 200ms Chaotic oscillator only during the player's turn.
   void _syncChaoticTimer() {
-    final chaoticActive = _activeChaoticRank != null &&
-        (gameMode == 'trials' || (gameMode == 'human' && roomLucky));
+    final chaoticActive = (_activeChaoticRank != null &&
+            (gameMode == 'trials' || (gameMode == 'human' && roomLucky))) ||
+        _arcadeChaoticInPlay;
     final active = chaoticActive &&
         isPlayerTurn &&
         !gameOver &&
@@ -6642,6 +7522,183 @@ void _handleSwipeUpModifier(String modifierType) async {
     ];
   }
 
+  /// Swap one opponent winged hand card for a random draw-pile card.
+  /// Returns false when the slot is not winged or the pile is empty.
+  bool _opponentWingedMulliganAt(int index) {
+    if (index < 0 || index >= opponentActualHand.length) return false;
+    if (!_handIndexIsWinged(index, forPlayer: false)) return false;
+    if (opponentActualDrawPile.isEmpty && gameMode != 'arcade') return false;
+
+    final rng = Random();
+    final card = opponentActualHand.removeAt(index);
+    if (index < opponentArcadeGimmicks.length) {
+      opponentArcadeGimmicks.removeAt(index);
+    }
+    final String base;
+    if (opponentActualDrawPile.isNotEmpty) {
+      base = opponentActualDrawPile
+          .removeAt(rng.nextInt(opponentActualDrawPile.length));
+    } else {
+      final full = _createFullDeck();
+      base = full[rng.nextInt(full.length)];
+    }
+    opponentActualDrawPile.insert(
+        rng.nextInt(opponentActualDrawPile.length + 1), card);
+    _insertArcadeHandAt(
+        opponentActualHand, opponentArcadeGimmicks, index, base);
+    activityLog.add('Opp winged mulligan!');
+    activityLogColor = Colors.lightBlueAccent;
+    return true;
+  }
+
+  /// All genuinely valid AI plays for the current field (with optional value mod).
+  List<Map<String, dynamic>> _aiCollectValidPlays(String? aiModifierToUse) {
+    final validPlays = <Map<String, dynamic>>[];
+
+    for (int i = 0; i < opponentActualHand.length; i++) {
+      final card = opponentActualHand[i];
+      if (field.isEmpty) {
+        if (card == 'a') {
+          validPlays.add({
+            'indices': [i],
+            'cards': ['a'],
+            'ops': [],
+            'aceOverrides': [14],
+            'isValid': true,
+            'score': 1.0,
+            'modifier': null,
+          });
+        } else {
+          for (final reading in _aiCardReadings(card)) {
+            validPlays.add({
+              'indices': [i],
+              'cards': [reading.playCard],
+              'ops': [],
+              'aceOverrides': List<int>.from(reading.aceOverrides),
+              'isValid': true,
+              'score': isBinaryCard(card) ? reading.value : 1.0,
+              'modifier': null,
+            });
+          }
+        }
+        continue;
+      }
+
+      final fieldCard = field.last;
+      final targetValue = fieldCard == 'a' && fieldAceValue != null
+          ? fieldAceValue!.toDouble()
+          : cardValue(fieldCard);
+
+      for (final reading in _aiCardReadings(card)) {
+        final played = [reading.playCard];
+        final mods = aiModifierToUse != null ? [aiModifierToUse] : <String>[];
+        if (!_playReachesWithModifiers(reading.value, targetValue, mods)) {
+          continue;
+        }
+        _addAiValidPlay(
+          validPlays,
+          indices: [i],
+          cards: played,
+          ops: const [],
+          aceOverrides: List<int>.from(reading.aceOverrides),
+          score: mods.isEmpty ? 3.0 : 4.0,
+          modifiers: mods,
+        );
+      }
+    }
+
+    if (opponentActualHand.length >= 2 && field.isNotEmpty) {
+      final fieldCard = field.last;
+      final targetValue = fieldCard == 'a' && fieldAceValue != null
+          ? fieldAceValue!.toDouble()
+          : cardValue(fieldCard);
+
+      for (int i = 0; i < opponentActualHand.length; i++) {
+        for (int j = i + 1; j < opponentActualHand.length; j++) {
+          final card1 = opponentActualHand[i];
+          final card2 = opponentActualHand[j];
+          for (final op in ['+', '-']) {
+            for (final r1 in _aiCardReadings(card1)) {
+              for (final r2 in _aiCardReadings(card2)) {
+                final raw =
+                    op == '+' ? r1.value + r2.value : r1.value - r2.value;
+                final played = [r1.playCard, r2.playCard];
+                final aceOverrides = <int>[
+                  ...r1.aceOverrides,
+                  ...r2.aceOverrides,
+                ];
+                final mods =
+                    aiModifierToUse != null ? [aiModifierToUse] : <String>[];
+                if (!_playReachesWithModifiers(raw, targetValue, mods)) {
+                  continue;
+                }
+                _addAiValidPlay(
+                  validPlays,
+                  indices: [i, j],
+                  cards: played,
+                  ops: [op],
+                  aceOverrides: aceOverrides,
+                  score: mods.isEmpty ? 2.0 : 3.0,
+                  modifiers: mods,
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return validPlays;
+  }
+
+  /// Winged: fish for a scoring card when stuck; on Medium/Hard, also swap
+  /// unused winged cards before a scoring play.
+  List<Map<String, dynamic>> _aiPreparePlaysWithWinged(String? aiModifierToUse) {
+    var validPlays = _aiCollectValidPlays(aiModifierToUse);
+    final arcadeWingedLive = _tripledArcadeMode &&
+        gameMode == 'arcade' &&
+        opponentArcadeGimmicks.any((t) => t.contains(ArcadeGimmick.winged));
+    final wingedLive =
+        _wingedEvensActive || _activeWingedRank != null || arcadeWingedLive;
+    if (!wingedLive || field.isEmpty) return validPlays;
+
+    // Stuck: no scoring play — mulligan winged cards until one appears.
+    var stuckAttempts = 0;
+    const maxStuck = 4;
+    while (validPlays.isEmpty &&
+        stuckAttempts < maxStuck &&
+        (opponentActualDrawPile.isNotEmpty || gameMode == 'arcade')) {
+      final magIdx = List.generate(opponentActualHand.length, (i) => i)
+          .indexWhere((i) => _handIndexIsWinged(i, forPlayer: false));
+      if (magIdx < 0) break;
+      if (!_opponentWingedMulliganAt(magIdx)) break;
+      stuckAttempts++;
+      validPlays = _aiCollectValidPlays(aiModifierToUse);
+    }
+
+    // Already able to score: on Medium/Hard, mulligan one unused winged card
+    // to improve the leftover hand (in-place swap keeps play indices stable).
+    if (validPlays.isNotEmpty &&
+        aiDifficulty > 1 &&
+        opponentActualDrawPile.isNotEmpty) {
+      validPlays.sort(
+          (a, b) => (b['score'] as double).compareTo(a['score'] as double));
+      final bestIndices =
+          Set<int>.from(List<int>.from(validPlays.first['indices'] as List));
+      for (var i = 0; i < opponentActualHand.length; i++) {
+        if (bestIndices.contains(i)) continue;
+        if (!_handIndexIsWinged(i, forPlayer: false)) continue;
+        if (aiDifficulty < 3 && Random().nextDouble() >= 0.55) continue;
+        if (_opponentWingedMulliganAt(i)) {
+          validPlays = _aiCollectValidPlays(aiModifierToUse);
+        }
+        break;
+      }
+    }
+
+    return validPlays;
+  }
+
   String buildPlayDescription(List<String> cards, List<String> ops) {
     if (cards.isEmpty) return '';
     String result = cardValue(cards[0]).toString().replaceAll('.0', '');
@@ -6658,7 +7715,7 @@ void _handleSwipeUpModifier(String modifierType) async {
 
   bool isValidPlay(List<String> playedCards, List<String> ops,
       String lastFieldCard, List<int>? aceOverrides,
-      {int? fieldAceValue, String? appliedModifier}) {
+      {int? fieldAceValue, List<String> appliedModifiers = const []}) {
     aceOverrides = aceOverrides ?? [];
 
     if (playedCards.isEmpty || playedCards.length > 3) return false;
@@ -6773,13 +7830,12 @@ void _handleSwipeUpModifier(String modifierType) async {
       lastVal = cardValue(lastFieldCard);
     }
 
-    if (appliedModifier == '±4') {
-      return pm4ReachesField(result, lastVal);
-    }
-    result = applyModifierValue(result, appliedModifier);
-    // Note: draw1 and rewind don't affect the calculation result
-
-    return _reachesFieldTarget(result, lastVal);
+    return reachesFieldWithModifiers(
+      result,
+      lastVal,
+      appliedModifiers,
+      allowMatch: _trialAllowsMatchingPlay,
+    );
   }
 
   Map<String, double> _calculateRemainingCardProbabilities() {
@@ -6969,14 +8025,18 @@ void _handleSwipeUpModifier(String modifierType) async {
       // which is tracked in Firebase. Reset local streak since we lost.
       if (gameMode == 'trials') {
         trialsStreak = 0;
+      } else if (gameMode == 'human') {
+        multiplayerLosses += 1;
+        winStreak = 0;
       } else {
         winStreak = 0;
-        if (gameMode != 'human' && aiDifficulty == 3) perfectSharpStreak = 0;
+        if (aiDifficulty == 3) perfectSharpStreak = 0;
       }
       clearSelections();
     });
     turnTimer?.cancel();
-    if (gameMode != 'human' && gameMode != 'trials' && aiDifficulty == 3) {
+    if (gameMode == 'human' ||
+        (gameMode != 'trials' && aiDifficulty == 3)) {
       _savePlaymatProgress();
     }
 
@@ -7058,25 +8118,34 @@ void _handleSwipeUpModifier(String modifierType) async {
 
   /// Mid-game point cue: winplay on the first earned point, winplay2 on every
   /// later non-final point (including the 3rd point in 4-stock / Lucky games).
-  /// The last prize uses [playGameWinSound] instead.
-  Future<void> playPrizeCardSound() async {
+  /// A scoring play that includes the charmed card uses [charmedwinplay2]
+  /// instead. The last prize uses [playGameWinSound] instead.
+  Future<void> playPrizeCardSound({bool charmed = false}) async {
     try {
       await _audioPlayer.stop();
-      final soundFile = playerValidPlaysCount >= 2
-          ? 'sounds/winplay2.mp3'
-          : 'sounds/winplay.mp3';
+      final String soundFile;
+      if (charmed) {
+        soundFile = 'sounds/charmedwinplay2.mp3';
+      } else if (playerValidPlaysCount >= 2) {
+        soundFile = 'sounds/winplay2.mp3';
+      } else {
+        soundFile = 'sounds/winplay.mp3';
+      }
       await _playScaled(_audioPlayer, soundFile, _resultSoundGain);
     } catch (e) {
     }
   }
 
-Future<void> playOpponentPrizeCardSound() async {
-  try {
-    await _oppWinAudioPlayer.stop();
-    await _playScaled(_oppWinAudioPlayer, 'sounds/oppwinplay.mp3', _resultSoundGain);
-  } catch (e) {
+  Future<void> playOpponentPrizeCardSound({bool charmed = false}) async {
+    try {
+      await _oppWinAudioPlayer.stop();
+      final soundFile = charmed
+          ? 'sounds/charmedoppwinplay.mp3'
+          : 'sounds/oppwinplay.mp3';
+      await _playScaled(_oppWinAudioPlayer, soundFile, _resultSoundGain);
+    } catch (e) {
+    }
   }
-}
 
   Future<void> playArcadeStreakSound() async {
     try {
@@ -7189,10 +8258,19 @@ Future<void> playOpponentPrizeCardSound() async {
   }
 
   void _assignTurnSeconds() {
-    if (gameMode == 'trials' && _trial != null) {
+    // Rushed (player only): holding the rushed rank forces a 2s turn clock,
+    // overriding other turn-clock trials in 2X. Shared match countdowns keep
+    // their budget and are not rewritten here.
+    if (!_trialsUseSharedClock &&
+        isPlayerTurn &&
+        _handHasRushed(playerHand)) {
+      timerSeconds = 2;
+      return;
+    }
+    if (gameMode == 'trials' && _timerTrialKind != null) {
       // Countdown trials keep a shared budget; setup seeds it once and plays only pause it.
-      if (usesSharedTrialClock(_trial!.kind)) return;
-      timerSeconds = trialClockSeconds(_trial!.kind);
+      if (_trialsUseSharedClock) return;
+      timerSeconds = trialClockSeconds(_timerTrialKind!);
       return;
     }
     int baseTime;
@@ -7234,6 +8312,9 @@ Future<void> playOpponentPrizeCardSound() async {
   @visibleForTesting
   int get debugOpponentTurnEpoch => _opponentTurnEpoch;
 
+  @visibleForTesting
+  void invalidateOpponentTurnsForTest() => _invalidateOpponentTurns();
+
   /// Schedules the AI after [delay], skipping stale calls from a prior deal.
   void _scheduleOpponentTurn([Duration delay = Duration.zero]) {
     final epoch = _opponentTurnEpoch;
@@ -7256,7 +8337,7 @@ Future<void> playOpponentPrizeCardSound() async {
     }
     if (holdMs > 0) {
       turnTimer?.cancel();
-      if (gameMode != 'arcade' && !(gameMode == 'trials' && usesSharedTrialClock(_trial?.kind))) {
+      if (gameMode != 'arcade' && !_trialsUseSharedClock) {
         _assignTurnSeconds();
         if (mounted) setState(() {});
       }
@@ -7268,12 +8349,14 @@ Future<void> playOpponentPrizeCardSound() async {
 
     turnTimer?.cancel();
 
-    final sharedTrialClock = gameMode == 'trials' && usesSharedTrialClock(_trial?.kind);
+    final sharedTrialClock = _trialsUseSharedClock;
 
     // Arcade / countdown trials — don't reset; continue from the remaining budget.
     if (gameMode == 'arcade' || sharedTrialClock) {
-      if (sharedTrialClock && timerSeconds <= 0) {
-        if (isPlayerTurn && !gameOver) {
+      if (timerSeconds <= 0) {
+        if (gameMode == 'arcade') {
+          if (!gameOver) _handleArcadeGameOver();
+        } else if (isPlayerTurn && !gameOver) {
           handlePlayerTimeout();
         }
         return;
@@ -7285,13 +8368,23 @@ Future<void> playOpponentPrizeCardSound() async {
       setState(() {});
       _syncChaoticTimer();
 
-      turnTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      final arcadePeriod =
+          gameMode == 'arcade' ? _arcadeTickPeriod : const Duration(seconds: 1);
+      final rushedWhenStarted = _arcadeRushedInPlay;
+      turnTimer = Timer.periodic(arcadePeriod, (timer) {
         if (!mounted) return;
+        if (gameMode == 'arcade' && _arcadeRushedInPlay != rushedWhenStarted) {
+          turnTimer?.cancel();
+          if (timerSeconds > 0 && !gameOver) startTimer();
+          return;
+        }
         setState(() {
           timerSeconds--;
           if (isPlayerTurn) _binaryFaceSeconds = timerSeconds;
           if (gameMode == 'arcade') {
-            arcadeSurvivalTime++; // Track survival time
+            // Wall-clock survival — don't double-count under 500ms rushed ticks.
+            _arcadeSurvivalMs += arcadePeriod.inMilliseconds;
+            arcadeSurvivalTime = _arcadeSurvivalMs ~/ 1000;
           }
         });
         if (timerSeconds <= 0) {
@@ -7339,6 +8432,7 @@ Future<void> playOpponentPrizeCardSound() async {
       message = "Time's up!";
       clearSelections();
       activePlayerModifier = null;
+      activePlayerModifierIndex = null;
       showModifierSelection = false;
     });
 
@@ -7555,15 +8649,28 @@ Future<void> playOpponentPrizeCardSound() async {
   }
 
   int? get _trialLockedAce =>
-      gameMode == 'trials' && _trial != null ? lockedAceValue(_trial!.kind) : null;
+      gameMode == 'trials'
+          ? _activeTrials
+              .map((s) => lockedAceValue(s.kind))
+              .whereType<int>()
+              .firstOrNull
+          : null;
 
   /// Cards a side refills to each turn: 3 in the 3-card hand trial, else 2.
-  int get _baseHandSize => gameMode == 'trials' ? trialHandSize(_trial?.kind) : 2;
+  int get _baseHandSize {
+    if (gameMode != 'trials') return 2;
+    var size = 2;
+    for (final spec in _activeTrials) {
+      final n = trialHandSize(spec.kind);
+      if (n > size) size = n;
+    }
+    return size;
+  }
 
   String _handCardFace(String card, int index) {
     if (isBinaryCard(card)) return _binaryResolvedFace(card);
     if (_climbAppliesTo(card)) return _climbResolvedFace(card);
-    if (_chaoticAppliesTo(card)) return _chaoticResolvedFace(card);
+    if (_chaoticAppliesTo(card, handIndex: index)) return _chaoticResolvedFace(card);
     if (card != 'a') return card;
     final locked = _trialLockedAce;
     if (locked != null) return '$locked';
@@ -7579,7 +8686,12 @@ Future<void> playOpponentPrizeCardSound() async {
       final card = playedCards[i];
       final handIndex = i < playedIndices.length ? playedIndices[i] : -1;
       if (card == 'a') {
-        final lockedAce = gameMode == 'trials' && _trial != null ? lockedAceValue(_trial!.kind) : null;
+        final lockedAce = gameMode == 'trials'
+            ? _activeTrials
+                .map((s) => lockedAceValue(s.kind))
+                .whereType<int>()
+                .firstOrNull
+            : null;
         if (lockedAce != null) {
           aceOverrides.add(lockedAce);
           continue;
@@ -7813,6 +8925,7 @@ Future<void> playOpponentPrizeCardSound() async {
 
           _markModifierUsed('rewind');
           activePlayerModifier = null;
+          activePlayerModifierIndex = null;
           activityLog.add('Field rewound!');
         });
         // Continue with normal play - do NOT return here
@@ -7826,6 +8939,7 @@ Future<void> playOpponentPrizeCardSound() async {
         safeDrawCards(playerHand, playerDrawPile, 1);
         _markModifierUsed('draw1');
         activePlayerModifier = null;
+        activePlayerModifierIndex = null;
         activityLog.add('Drew extra card!');
       });
       // Continue with normal play
@@ -7840,8 +8954,10 @@ Future<void> playOpponentPrizeCardSound() async {
       return;
     }
 
-    List<String> playedCards =
-        _resolveBinaryCards(selectedIndices.map((i) => playerHand[i]).toList());
+    List<String> playedCards = _resolveBinaryCards(
+      selectedIndices.map((i) => playerHand[i]).toList(),
+      handIndices: List<int>.from(selectedIndices),
+    );
     List<int> aceOverrides = await promptForAceValues(playedCards, selectedIndices);
 
     // In arcade mode, don't cancel timer - it runs continuously
@@ -7864,7 +8980,10 @@ Future<void> playOpponentPrizeCardSound() async {
       return;
     }
 
-    playedCards = _resolveBinaryCards(selectedIndices.map((i) => playerHand[i]).toList());
+    playedCards = _resolveBinaryCards(
+      selectedIndices.map((i) => playerHand[i]).toList(),
+      handIndices: List<int>.from(selectedIndices),
+    );
 
     while (selectedOps.length < selectedIndices.length - 1) {
       selectedOps.add('+');
@@ -7883,7 +9002,8 @@ Future<void> playOpponentPrizeCardSound() async {
     }
 
     List<String> savedSelectedOps = List.from(selectedOps);
-    String? appliedModifier = activePlayerModifier; // FIXED: Store the modifier
+    final appliedModifiers = _selectedPlayModifiers();
+    String? appliedModifier = _selectedPlayModifierLabel();
 
     // Validate the move BEFORE updating local state
     bool isFirstPlay = field.isEmpty;
@@ -7896,25 +9016,32 @@ Future<void> playOpponentPrizeCardSound() async {
       // FIXED: Pass the modifier to validation
       isValidMove = isValidPlay(
           playedCards, selectedOps, prevFieldCard, aceOverrides,
-          fieldAceValue: fieldAceValue, appliedModifier: appliedModifier);
+          fieldAceValue: fieldAceValue,
+          appliedModifiers: appliedModifiers);
       if (isValidMove &&
           gameMode == 'trials' &&
-          (_trial?.kind == TrialKind.doublesOnly ||
-              _trial?.kind == TrialKind.halvesOnly ||
-              _trial?.kind == TrialKind.matchingOnly ||
-              _trial?.kind == TrialKind.finishByDoubling ||
-              _trial?.kind == TrialKind.finishByHalving ||
-              _trial?.kind == TrialKind.finishByMatching)) {
+          _activeTrials.any((s) =>
+              s.kind == TrialKind.doublesOnly ||
+              s.kind == TrialKind.halvesOnly ||
+              s.kind == TrialKind.matchingOnly ||
+              s.kind == TrialKind.finishByDoubling ||
+              s.kind == TrialKind.finishByHalving ||
+              s.kind == TrialKind.finishByMatching)) {
         playRelation = _playFieldRelation(
           playedCards,
           savedSelectedOps,
           prevFieldCard,
           aceOverrides,
-          appliedModifier: appliedModifier,
+          appliedModifiers: appliedModifiers,
           lastFieldAceValue: prevFieldAceValue,
         );
       }
     }
+
+    // 3X Arcade tags on the cards about to leave the hand.
+    final playedArcadeGimmicks = <ArcadeGimmick>{
+      for (final i in selectedIndices) ..._playerArcadeTagsAt(i),
+    };
 
     // Remove cards from hand
     List<int> validatedIndices = [];
@@ -7929,9 +9056,7 @@ Future<void> playOpponentPrizeCardSound() async {
 
     validatedIndices.sort((a, b) => b.compareTo(a));
     for (int index in validatedIndices) {
-      if (index >= 0 && index < playerHand.length) {
-        playerHand.removeAt(index);
-      }
+      _removeArcadeHandAt(playerHand, playerArcadeGimmicks, index);
     }
     _aceValueFromHandSwipe.clear();
 
@@ -8013,10 +9138,13 @@ Future<void> playOpponentPrizeCardSound() async {
     // Create play description with modifier info
     String playDescription =
         _createPlayDescription(playedCards, savedSelectedOps, aceOverrides);
-    if (appliedModifier != null) {
-      playDescription += ' ($appliedModifier)';
-      // Mark modifier as used
-      _markModifierUsed(appliedModifier);
+    if (appliedModifiers.isNotEmpty) {
+      playDescription += ' (${appliedModifier ?? appliedModifiers.join('+')})';
+      _markAppliedPlayModifiers();
+      if (appliedModifiers.contains('shield')) {
+        _shieldUsedThisTurn = true;
+        _shieldBlocksOpponentPoint = true;
+      }
     }
 
     activityLog.add(playDescription);
@@ -8037,11 +9165,14 @@ Future<void> playOpponentPrizeCardSound() async {
   if (gameMode == 'arcade') {
     print('\n>>>>> VALID ARCADE PLAY DETECTED >>>>>');
     print('      Before _awardArcadePoints - consecutivePlayerWins = $consecutivePlayerWins');
-    _awardArcadePoints();
+    _noteArcadeOneSecondOutcome(scored: true);
+    _awardArcadePoints(
+        charmed: playedArcadeGimmicks.contains(ArcadeGimmick.charmed));
     print('      After _awardArcadePoints - consecutivePlayerWins = $consecutivePlayerWins');
     
     // Refresh player modifiers on valid play
-    _refreshPlayerModifiersOnWin(appliedModifier);
+    _refreshPlayerModifiersOnWin(
+        appliedModifiers.isEmpty ? null : appliedModifiers.first);
     
     HapticFeedback.mediumImpact();
     _triggerScoreShake(); // Shake arcade score on valid play
@@ -8050,7 +9181,11 @@ Future<void> playOpponentPrizeCardSound() async {
     
     // Adjust timer FIRST to increment consecutivePlayerWins, then play sound based on new value
     print('      About to call _adjustArcadeTimer');
-    _adjustArcadeTimer(playerWon: true, cardsUsed: playedCards.length, usedModifier: appliedModifier);
+    _adjustArcadeTimer(
+        playerWon: true,
+        cardsUsed: playedCards.length,
+        usedModifier: appliedModifier,
+        charmed: playedArcadeGimmicks.contains(ArcadeGimmick.charmed));
     print('      After _adjustArcadeTimer - consecutivePlayerWins = $consecutivePlayerWins');
     
     // Play arcade streak sound based on consecutive valid plays (NOW consecutivePlayerWins is updated)
@@ -8071,19 +9206,31 @@ Future<void> playOpponentPrizeCardSound() async {
       }
     });
   } else if (playerPrizeCards.isNotEmpty) {
-    final grantsPrize = _trialAllowsPrize(appliedModifier, savedSelectedOps, relation: playRelation);
+    final grantsPrize = _trialAllowsPrize(
+        appliedModifiers.isNotEmpty ? appliedModifiers.first : null,
+        savedSelectedOps,
+        relation: playRelation);
     if (grantsPrize) {
     final prizesBefore = playerPrizeCards.length;
     HapticFeedback.mediumImpact();
     playerPrizeCards.removeLast();
-    _noteTrialPoint(prizesBefore, appliedModifier, playedCards, aceOverrides,
-        ops: savedSelectedOps, relation: playRelation);
+    _noteTrialPoint(
+        prizesBefore,
+        appliedModifiers.isNotEmpty ? appliedModifiers.first : null,
+        playedCards,
+        aceOverrides,
+        ops: savedSelectedOps,
+        relation: playRelation,
+        appliedModifiers: appliedModifiers);
     _applyCharmBonus(playedCards, forPlayer: true);
     _biasSizeTrialNextDraw(prizesBefore);
     // Only play sound if not the final prize card
     if (playerPrizeCards.isNotEmpty) {
       playerValidPlaysCount++; // Increment counter on valid play
-      playPrizeCardSound();
+      final charmed = _activeCharmedRank;
+      playPrizeCardSound(
+        charmed: charmed != null && playedCards.contains(charmed),
+      );
     }
     // Trigger shine animation on winning card
     setState(() {
@@ -8112,9 +9259,28 @@ Future<void> playOpponentPrizeCardSound() async {
       // Arcade mode: reset player streak on invalid play
       if (gameMode == 'arcade') {
         print('      [ARCADE] Invalid play detected - resetting consecutivePlayerWins from $consecutivePlayerWins to 0');
+        // Count before Hexed can pull the clock off 1s.
+        final forcedOver = _noteArcadeOneSecondOutcome(scored: false);
         setState(() {
           consecutivePlayerWins = 0;
+          // Hexed miss: extra time sting (no prize stocks in Arcade).
+          if (playedArcadeGimmicks.contains(ArcadeGimmick.hexed)) {
+            timerSeconds = (timerSeconds - 2).clamp(0, 60);
+            _floatingTextValue = '-2';
+            _showFloatingText = true;
+            _floatingTextController.forward(from: 0.0);
+          }
         });
+        // Hexed (or any clamp) can zero the clock without the 1s anti-stall path.
+        if (forcedOver || timerSeconds <= 0) {
+          if (!forcedOver && !gameOver) {
+            turnTimer?.cancel();
+            _handleArcadeGameOver();
+          }
+          clearSelections();
+          _clearActiveModifierSelection();
+          return;
+        }
       }
     }
 
@@ -8145,11 +9311,8 @@ Future<void> playOpponentPrizeCardSound() async {
       _scheduleOpponentTurn(delay);
     }
 
-    // Clear active modifier after use
-    if (appliedModifier != null) {
-      setState(() {
-        activePlayerModifier = null;
-      });
+    if (appliedModifiers.isNotEmpty) {
+      setState(() => _clearActiveModifierSelection());
     }
 
     checkForWin();
@@ -8201,7 +9364,9 @@ Future<void> playOpponentPrizeCardSound() async {
           message = "Opponent has no cards left!";
           isPlayerTurn = true;
           _trialModUsedThisTurn = false;
-      _copycatUsedThisTurn = false;
+          _copycatUsedThisTurn = false;
+          _shieldUsedThisTurn = false;
+          _shieldBlocksOpponentPoint = false;
         });
         startTimer();
         return;
@@ -8227,9 +9392,10 @@ Future<void> playOpponentPrizeCardSound() async {
       // Get available modifiers for AI (but skip if difficulty is 1)
       List<String> availableModifiers = [];
       if (aiDifficulty > 1) {
-        // Only use modifiers on Medium (2) and Hard (3) difficulty
-        for (String key in opponentModifiers.keys) {
-          if (!opponentModifiers[key]!) {
+        // Only use modifiers on Medium (2) and Hard (3) difficulty —
+        // and only the dealt slots, not the full modifier map.
+        for (final key in opponentAvailableModifiers) {
+          if (!(opponentModifiers[key] ?? false)) {
             availableModifiers.add(key);
           }
         }
@@ -8288,12 +9454,22 @@ Future<void> playOpponentPrizeCardSound() async {
               Random().nextDouble() < 0.4) {
             setState(() {
               if (opponentActualDrawPile.isNotEmpty) {
-                opponentActualHand.add(opponentActualDrawPile.removeAt(0));
+                final base = opponentActualDrawPile.removeAt(0);
+                if (gameMode == 'arcade') {
+                  _appendArcadeDealt(
+                      opponentActualHand, opponentArcadeGimmicks, base);
+                } else {
+                  opponentActualHand.add(base);
+                }
                 opponentHand.add('cardback');
               } else if (gameMode == 'arcade') {
                 // Bottomless arcade deck for opponent
                 final full = _createFullDeck();
-                opponentActualHand.add(full[Random().nextInt(full.length)]);
+                _appendArcadeDealt(
+                  opponentActualHand,
+                  opponentArcadeGimmicks,
+                  full[Random().nextInt(full.length)],
+                );
                 opponentHand.add('cardback');
               }
               opponentModifiers['draw1'] = true;
@@ -8315,127 +9491,10 @@ Future<void> playOpponentPrizeCardSound() async {
         }
       }
 
-      List<Map<String, dynamic>> validPlays = [];
-
-      // STEP 1: Find ALL genuinely valid single-card plays (INCLUDING MODIFIER EFFECTS).
-      // Binary hybrids are searched as both faces; the player's timer is not used.
-      for (int i = 0; i < opponentActualHand.length; i++) {
-        final card = opponentActualHand[i];
-        if (field.isEmpty) {
-          // Opening play: aces stay 14; Binary offers both faces (higher scores prefer).
-          if (card == 'a') {
-            validPlays.add({
-              'indices': [i],
-              'cards': ['a'],
-              'ops': [],
-              'aceOverrides': [14],
-              'isValid': true,
-              'score': 1.0,
-              'modifier': null,
-            });
-          } else {
-            for (final reading in _aiCardReadings(card)) {
-              validPlays.add({
-                'indices': [i],
-                'cards': [reading.playCard],
-                'ops': [],
-                'aceOverrides': List<int>.from(reading.aceOverrides),
-                'isValid': true,
-                'score': isBinaryCard(card) ? reading.value : 1.0,
-                'modifier': null,
-              });
-            }
-          }
-          continue;
-        }
-
-        final fieldCard = field.last;
-        final targetValue = fieldCard == 'a' && fieldAceValue != null
-            ? fieldAceValue!.toDouble()
-            : cardValue(fieldCard);
-
-        for (final reading in _aiCardReadings(card)) {
-          if (_reachesFieldTarget(reading.value, targetValue)) {
-            validPlays.add({
-              'indices': [i],
-              'cards': [reading.playCard],
-              'ops': [],
-              'aceOverrides': List<int>.from(reading.aceOverrides),
-              'isValid': true,
-              'score': 3.0,
-              'modifier': null,
-            });
-          }
-          if (aiModifierToUse != null) {
-            final modifiedValue =
-                _applyModifierToValue(reading.value, aiModifierToUse);
-            if (_reachesFieldTarget(modifiedValue, targetValue)) {
-              validPlays.add({
-                'indices': [i],
-                'cards': [reading.playCard],
-                'ops': [],
-                'aceOverrides': List<int>.from(reading.aceOverrides),
-                'isValid': true,
-                'score': 4.0,
-                'modifier': aiModifierToUse,
-              });
-            }
-          }
-        }
-      }
-
-      // STEP 2: Find valid two-card combinations (including Binary face choices).
-      if (opponentActualHand.length >= 2 && field.isNotEmpty) {
-        final fieldCard = field.last;
-        final targetValue = fieldCard == 'a' && fieldAceValue != null
-            ? fieldAceValue!.toDouble()
-            : cardValue(fieldCard);
-
-        for (int i = 0; i < opponentActualHand.length; i++) {
-          for (int j = i + 1; j < opponentActualHand.length; j++) {
-            final card1 = opponentActualHand[i];
-            final card2 = opponentActualHand[j];
-            for (final op in ['+', '-']) {
-              for (final r1 in _aiCardReadings(card1)) {
-                for (final r2 in _aiCardReadings(card2)) {
-                  final result =
-                      op == '+' ? r1.value + r2.value : r1.value - r2.value;
-                  final aceOverrides = <int>[
-                    ...r1.aceOverrides,
-                    ...r2.aceOverrides,
-                  ];
-                  if (_reachesFieldTarget(result, targetValue)) {
-                    validPlays.add({
-                      'indices': [i, j],
-                      'cards': [r1.playCard, r2.playCard],
-                      'ops': [op],
-                      'aceOverrides': aceOverrides,
-                      'isValid': true,
-                      'score': 2.0,
-                      'modifier': null,
-                    });
-                  }
-                  if (aiModifierToUse != null) {
-                    final modifiedResult =
-                        _applyModifierToValue(result, aiModifierToUse);
-                    if (_reachesFieldTarget(modifiedResult, targetValue)) {
-                      validPlays.add({
-                        'indices': [i, j],
-                        'cards': [r1.playCard, r2.playCard],
-                        'ops': [op],
-                        'aceOverrides': List<int>.from(aceOverrides),
-                        'isValid': true,
-                        'score': 3.0,
-                        'modifier': aiModifierToUse,
-                      });
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
+      // STEP 1–2: Collect scoring plays; Winged may mulligan first when stuck
+      // (or swap an unused winged card on Medium/Hard).
+      final List<Map<String, dynamic>> validPlays =
+          _aiPreparePlaysWithWinged(aiModifierToUse);
 
       // STEP 3: Choose the best play
       Map<String, dynamic>? chosenPlay;
@@ -8450,7 +9509,7 @@ Future<void> playOpponentPrizeCardSound() async {
       } else {
         // FALLBACK: Play first card (this should rarely happen). In a Hexed trial,
         // prefer a card that is not cursed so the AI does not hand itself a penalty.
-        final hexedCursed = gameMode == 'trials' ? hexedRank(_trial) : null;
+        final hexedCursed = gameMode == 'trials' ? _activeHexedRank : null;
         final fallbackIdx = hexedCursed == null
             ? 0
             : opponentActualHand.indexWhere((c) => c != hexedCursed).clamp(0, opponentActualHand.length - 1);
@@ -8482,19 +9541,21 @@ Future<void> playOpponentPrizeCardSound() async {
       List<String> opsToPlay = List<String>.from(chosenPlay['ops']);
       List<int> aceOverrides = List<int>.from(chosenPlay['aceOverrides']);
       bool isValidPlay = chosenPlay['isValid'];
-      String? usedModifier = chosenPlay['modifier'];
+      final usedModifiers = List<String>.from(
+        chosenPlay['modifiers'] as List<dynamic>? ??
+            (chosenPlay['modifier'] != null
+                ? [chosenPlay['modifier'] as String]
+                : const <String>[]),
+      );
 
-      // Mark modifier as used if AI used one
-      if (usedModifier != null) {
-        opponentModifiers[usedModifier] = true;
+      for (final m in usedModifiers) {
+        opponentModifiers[m] = true;
       }
 
       // Remove cards from AI hand (in reverse order to maintain indices)
       indicesToPlay.sort((a, b) => b.compareTo(a));
       for (int index in indicesToPlay) {
-        if (index >= 0 && index < opponentActualHand.length) {
-          opponentActualHand.removeAt(index);
-        }
+        _removeArcadeHandAt(opponentActualHand, opponentArcadeGimmicks, index);
       }
 
       // Update display hand
@@ -8577,8 +9638,8 @@ Future<void> playOpponentPrizeCardSound() async {
           }
         }
 
-        if (usedModifier != null) {
-          playDescription += ' ($usedModifier)';
+        if (usedModifiers.isNotEmpty) {
+          playDescription += ' (${usedModifiers.join('+')})';
         }
 
         activityLog.add(playDescription);
@@ -8606,7 +9667,13 @@ Future<void> playOpponentPrizeCardSound() async {
         // Arcade mode: adjust timer for opponent win
         if (gameMode == 'arcade') {
           _adjustArcadeTimer(playerWon: false);
-          _refreshOpponentModifiersOnWin(usedModifier);
+          if (timerSeconds <= 0 && !gameOver) {
+            turnTimer?.cancel();
+            _handleArcadeGameOver();
+            return;
+          }
+          _refreshOpponentModifiersOnWin(
+              usedModifiers.isEmpty ? null : usedModifiers.first);
           playOpponentPrizeCardSound();
           
           // Trigger opponent win shine animation
@@ -8619,21 +9686,25 @@ Future<void> playOpponentPrizeCardSound() async {
             }
           });
         } else if (opponentPrizeCards.isNotEmpty) {
-          opponentPrizeCards.removeLast();
-          _applyCharmBonus(cardsToPlay, forPlayer: false);
-          // Only play sound if opponent still has prize cards left (not the final one)
-          if (opponentPrizeCards.isNotEmpty) {
-            playOpponentPrizeCardSound();
-          }
-          // Trigger opponent win shine animation
-          _showOpponentWinShine = true;
-          Future.delayed(const Duration(milliseconds: 800), () {
-            if (mounted) {
-              setState(() {
-                _showOpponentWinShine = false;
-              });
+          final awarded = _tryAwardOpponentPrize(charmCards: cardsToPlay);
+          // Only play sound / shine when a prize was actually taken.
+          if (awarded) {
+            if (opponentPrizeCards.isNotEmpty) {
+              final charmed = _activeCharmedRank;
+              playOpponentPrizeCardSound(
+                charmed: charmed != null && cardsToPlay.contains(charmed),
+              );
             }
-          });
+            // Trigger opponent win shine animation
+            _showOpponentWinShine = true;
+            Future.delayed(const Duration(milliseconds: 800), () {
+              if (mounted) {
+                setState(() {
+                  _showOpponentWinShine = false;
+                });
+              }
+            });
+          }
         }
       } else {
         // Invalid play - no prize
@@ -8648,11 +9719,20 @@ Future<void> playOpponentPrizeCardSound() async {
       // Replenish AI hand
       while (opponentActualHand.length < _baseHandSize) {
         if (opponentActualDrawPile.isNotEmpty) {
-          opponentActualHand.add(opponentActualDrawPile.removeAt(0));
+          final base = opponentActualDrawPile.removeAt(0);
+          if (gameMode == 'arcade') {
+            _appendArcadeDealt(opponentActualHand, opponentArcadeGimmicks, base);
+          } else {
+            opponentActualHand.add(base);
+          }
         } else if (gameMode == 'arcade') {
           // Bottomless arcade deck for opponent
           final full = _createFullDeck();
-          opponentActualHand.add(full[Random().nextInt(full.length)]);
+          _appendArcadeDealt(
+            opponentActualHand,
+            opponentArcadeGimmicks,
+            full[Random().nextInt(full.length)],
+          );
         } else {
           break;
         }
@@ -8669,7 +9749,10 @@ Future<void> playOpponentPrizeCardSound() async {
       setState(() {
         isPlayerTurn = true;
         _trialModUsedThisTurn = false;
-      _copycatUsedThisTurn = false;
+        _copycatUsedThisTurn = false;
+        _shieldUsedThisTurn = false;
+        // Shield only covers this opponent turn.
+        _shieldBlocksOpponentPoint = false;
         message = "Your turn!";
         // Reset arcade shuffle for new turn
         if (gameMode == 'arcade') {
@@ -8700,9 +9783,37 @@ Future<void> playOpponentPrizeCardSound() async {
     }
   }
 
-// Helper method to apply modifiers to calculated values
-  double _applyModifierToValue(double value, String modifier) =>
-      applyModifierValue(value, modifier);
+  bool _playReachesWithModifiers(
+    double raw,
+    double target,
+    List<String> modifiers,
+  ) =>
+      reachesFieldWithModifiers(
+        raw,
+        target,
+        modifiers,
+        allowMatch: _trialAllowsMatchingPlay,
+      );
+
+  void _addAiValidPlay(
+    List<Map<String, dynamic>> validPlays, {
+    required List<int> indices,
+    required List<String> cards,
+    required List<String> ops,
+    required List<int> aceOverrides,
+    required double score,
+    List<String> modifiers = const [],
+  }) {
+    validPlays.add({
+      'indices': indices,
+      'cards': cards,
+      'ops': ops,
+      'aceOverrides': aceOverrides,
+      'isValid': true,
+      'score': score,
+      'modifiers': modifiers,
+    });
+  }
 
   void toggleCardSelection(int index) {
     if (index < 0 || index >= playerHand.length) {
@@ -8845,8 +9956,8 @@ void _instantPlayCard(int index) async {
     final timerSize = isSmallPhone 
         ? 50.0 
         : (isShortScreen ? 55.0 : (isMobile ? 60.0 : (isTablet ? 75.0 : 90.0)));
-    final timerTotal = gameMode == 'trials' && usesSharedTrialClock(_trial?.kind)
-        ? trialClockSeconds(_trial!.kind)
+    final timerTotal = _trialsUseSharedClock
+        ? trialClockSeconds(_timerTrialKind!)
         : 10;
     return Padding(
       padding: EdgeInsets.only(left: isSmallPhone ? 8 : (isMobile ? 12 : 24)),
@@ -8898,6 +10009,8 @@ void _instantPlayCard(int index) async {
     switch (modifier) {
       case 'copycat':
         return field.isNotEmpty && !_copycatUsedThisTurn && playerHand.length < 3;
+      case 'shield':
+        return !_shieldUsedThisTurn;
       case 'downscale':
         return playerHand.any(canDownscaleCard);
       case 'upscale':
@@ -8928,73 +10041,70 @@ void _instantPlayCard(int index) async {
       for (int i = 0; i < playerAvailableModifiers.length; i++) ...[
         if (i > 0) SizedBox(width: isSmallPhone ? 6 : (isMobile ? 8 : 12)),
         GestureDetector(
-          onVerticalDragStart: (_) {
-            setState(() {
-              _swipingModifierIndex = i;
-              _swipeTiltAmount = 0.0;
-            });
-          },
-          onVerticalDragUpdate: _swipingModifierIndex == i
-              ? (details) {
-                  setState(() {
-                    _swipeTiltAmount = (_swipeTiltAmount - details.delta.dy / 60).clamp(0.0, 1.0);
-                  });
-                }
-              : null,
-          onVerticalDragEnd: (details) {
-            final willTrigger = details.primaryVelocity != null &&
-                details.primaryVelocity! < -300 &&
-                isPlayerTurn &&
-                !gameOver &&
-                selectedIndices.isNotEmpty;
-            if (_swipingModifierIndex == i && !willTrigger) {
+            onVerticalDragStart: (_) {
               setState(() {
-                _swipingModifierIndex = null;
+                _swipingModifierIndex = i;
                 _swipeTiltAmount = 0.0;
               });
-            }
-            if (willTrigger) {
-              _handleSwipeUpModifier(playerAvailableModifiers[i]);
-            }
-          },
-          child: _swipingModifierIndex == i && _swipeTiltAmount > 0
-              ? Transform.translate(
-                  offset: Offset(0, -3 * _swipeTiltAmount),
+            },
+            onVerticalDragUpdate: _swipingModifierIndex == i
+                ? (details) {
+                    setState(() {
+                      _swipeTiltAmount =
+                          (_swipeTiltAmount - details.delta.dy / 60).clamp(0.0, 1.0);
+                    });
+                  }
+                : null,
+            onVerticalDragEnd: (details) {
+              final willTrigger = details.primaryVelocity != null &&
+                  details.primaryVelocity! < -300 &&
+                  isPlayerTurn &&
+                  !gameOver &&
+                  selectedIndices.isNotEmpty;
+              if (_swipingModifierIndex == i && !willTrigger) {
+                setState(() {
+                  _swipingModifierIndex = null;
+                  _swipeTiltAmount = 0.0;
+                });
+              }
+              if (willTrigger) {
+                _handleSwipeUpModifier(playerAvailableModifiers[i], index: i);
+              }
+            },
+            child: Builder(
+              builder: (context) {
+                final swiping = _swipingModifierIndex == i && _swipeTiltAmount > 0;
+                final tilt = swiping ? _swipeTiltAmount : 0.0;
+                return Transform.translate(
+                  offset: Offset(0, -3 * tilt),
                   child: Transform(
                     alignment: Alignment.bottomCenter,
-                    transform: Matrix4.identity()..rotateX(-0.12 * _swipeTiltAmount),
+                    transform: Matrix4.identity()..rotateX(-0.12 * tilt),
                     child: AnimatedModifierCard(
-                      key: ValueKey("mod-flip-$_gameSessionId-$i-${playerAvailableModifiers[i]}"),
+                      key: ValueKey("mod-slot-$_gameSessionId-$i"),
                       modifierType: playerAvailableModifiers[i],
                       tooltip: _getModifierTooltip(playerAvailableModifiers[i]),
                       used: _modifierShownUsed(i),
                       onTap: !_modifierShownUsed(i) &&
                               _canActivateModifier(playerAvailableModifiers[i])
-                          ? () => _useModifier(playerAvailableModifiers[i])
+                          ? () => _useModifier(playerAvailableModifiers[i], index: i)
                           : null,
                       isMobile: isMobile,
                       isSmallPhone: isSmallPhone,
-                      isSelected: activePlayerModifier == playerAvailableModifiers[i],
-                      cardBackAsset: playerCardbackAssets[playerId] ?? CardWidget.defaultCardBackAsset,
+                      isSelected: _modifierSlotSelected(i),
+                      selectedBorderColor: _playModifierSelectedBorder,
+                      cardBackAsset: playerCardbackAssets[playerId] ??
+                          CardWidget.defaultCardBackAsset,
                       flipIndex: i,
+                      playEntranceFlip: !_modifierSlotsRevealed.contains(i),
+                      onEntranceFlipComplete: () {
+                        _modifierSlotsRevealed.add(i);
+                      },
                     ),
                   ),
-                )
-              : AnimatedModifierCard(
-                  key: ValueKey("mod-flip-$_gameSessionId-$i-${playerAvailableModifiers[i]}"),
-                  modifierType: playerAvailableModifiers[i],
-                  tooltip: _getModifierTooltip(playerAvailableModifiers[i]),
-                  used: _modifierShownUsed(i),
-                  onTap: !_modifierShownUsed(i) &&
-                          _canActivateModifier(playerAvailableModifiers[i])
-                      ? () => _useModifier(playerAvailableModifiers[i])
-                      : null,
-                  isMobile: isMobile,
-                  isSmallPhone: isSmallPhone,
-                  isSelected: activePlayerModifier == playerAvailableModifiers[i],
-                  cardBackAsset: playerCardbackAssets[playerId] ?? CardWidget.defaultCardBackAsset,
-                  flipIndex: i,
-                ),
+                );
+              },
+            ),
         ),
       ],
     ],
@@ -9030,8 +10140,16 @@ void _instantPlayCard(int index) async {
         return '↓';
       case 'upscale':
         return '↑';
+      case '±0.5':
+        return '±0.5';
+      case '±1':
+        return '±1';
+      case '±2':
+        return '±2';
       case '±4':
         return '±4';
+      case 'shield':
+        return 'S';
       default:
         if (modifier.startsWith('+') || modifier.startsWith('-')) return modifier;
         return '?';
@@ -9070,8 +10188,16 @@ void _instantPlayCard(int index) async {
         return 'Halve High Cards in Hand';
       case 'upscale':
         return 'Double Low Cards in Hand';
+      case '±0.5':
+        return 'Result ±0.5 (Double/Half)';
+      case '±1':
+        return 'Result ±1 (Double/Half)';
+      case '±2':
+        return 'Result ±2 (Double/Half)';
       case '±4':
         return 'Result ±4 (Double/Half)';
+      case 'shield':
+        return 'Block opponent point\nnext turn';
       default:
         if (modifier.startsWith('+')) {
           return 'Add  to Result';
@@ -9113,6 +10239,12 @@ void _instantPlayCard(int index) async {
         return 'assets/images/upsizemod_icon.png';
       case 'downscale':
         return 'assets/images/downsizemod_icon.png';
+      case '±0.5':
+        return 'assets/images/-halfmod.png';
+      case '±1':
+        return 'assets/images/+1mod.png';
+      case '±2':
+        return 'assets/images/+3mod.png';
       default:
         if (modifier.startsWith('+')) return 'assets/images/+11mod.png';
         if (modifier.startsWith('-')) return 'assets/images/-3mod.png';
@@ -9349,7 +10481,7 @@ void _instantPlayCard(int index) async {
         Container(
           decoration: BoxDecoration(
             border: Border.all(
-              color: GameVisuals.selectionRowBorder,
+              color: _playSelectionRowBorder,
               width: isSmallPhone ? 3 : 4,
             ),
             borderRadius: BorderRadius.circular(8),
@@ -9364,12 +10496,14 @@ void _instantPlayCard(int index) async {
               enabled: isPlayerTurn &&
                   (isBinaryCard(cardValue) ||
                       _climbAppliesTo(cardValue) ||
-                      _chaoticAppliesTo(cardValue)),
+                      _chaoticAppliesTo(cardValue, handIndex: handIndex)),
               child: CardWidget(
                 value: _handCardFace(cardValue, handIndex),
                 isJoker: _handCardFace(cardValue, handIndex) == 'jkr',
                 wearEquip: true,
-                forceChaotic: _chaoticAppliesTo(cardValue),
+                forceChaotic:
+                    _chaoticAppliesTo(cardValue, handIndex: handIndex),
+                arcadeGimmicks: _playerArcadeTagsAt(handIndex),
               ),
             ),
           ),
@@ -9493,31 +10627,182 @@ void _instantPlayCard(int index) async {
   /// widgets, drawn as ink-bordered cream pieces. Save is pinned by the shell.
   Widget _flexIfTactile(Widget w) => GameVisuals.isTactile ? Flexible(child: w) : w;
 
-  Widget _settingsStat(String label, String value) {
-    return Column(
+  Widget _settingsStatLine(String label, Widget value) {
+    final ink = GameVisuals.isTactile;
+    return Row(
       children: [
-        Text(
-          label,
-          textAlign: TextAlign.center,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
-            fontFamily: GameVisuals.fontFamily,
-            fontSize: 12,
+        Expanded(
+          child: Text(
+            label,
+            style: TextStyle(
+              color: ink ? TactilePalette.ink : Colors.white,
+              fontFamily: GameVisuals.fontFamily,
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+            ),
           ),
         ),
-        const SizedBox(height: 4),
-        Text(
-          value,
-          style: TextStyle(
-            color: GameVisuals.isTactile ? TactilePalette.sky : Colors.blueAccent,
-            fontFamily: GameVisuals.fontFamily,
-            fontSize: 16,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
+        value,
       ],
+    );
+  }
+
+  Widget _settingsStatBox(List<Widget> lines) {
+    final ink = GameVisuals.isTactile;
+    final children = <Widget>[];
+    for (var i = 0; i < lines.length; i++) {
+      if (i > 0) {
+        children.add(Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Divider(
+            height: 1,
+            thickness: 1.5,
+            color: ink
+                ? TactilePalette.ink.withValues(alpha: 0.18)
+                : Colors.white24,
+          ),
+        ));
+      }
+      children.add(lines[i]);
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: ink ? TactilePalette.cream : Colors.white10,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: ink ? TactilePalette.ink : Colors.white24,
+            width: ink ? 2.5 : 1,
+          ),
+          boxShadow: ink
+              ? const [
+                  BoxShadow(
+                    color: TactilePalette.ink,
+                    offset: Offset(0, 3),
+                    blurRadius: 0,
+                  ),
+                ]
+              : null,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: children,
+        ),
+      ),
+    );
+  }
+
+  Widget _settingsStatValue(String value) {
+    return Text(
+      value,
+      style: TextStyle(
+        color: GameVisuals.isTactile ? TactilePalette.sky : Colors.blueAccent,
+        fontFamily: GameVisuals.fontFamily,
+        fontSize: 18,
+        fontWeight: FontWeight.bold,
+      ),
+    );
+  }
+
+  List<Widget> _buildSettingsStatsPane() {
+    return [
+      _settingsStatBox([
+        _settingsStatLine('Sharp Wins', _settingsStatValue('$totalWins')),
+        _settingsStatLine('Sharp Streak', _settingsStatValue('$highScore')),
+      ]),
+      _settingsStatBox([
+        _settingsStatLine('Trial Wins', _settingsStatValue('$trialWins')),
+        _settingsStatLine('Trial Streak', _settingsStatValue('$trialBestStreak')),
+      ]),
+      _settingsStatBox([
+        _settingsStatLine(
+            'Versus Wins', _settingsStatValue('$multiplayerWins')),
+        _settingsStatLine(
+            'Versus Losses', _settingsStatValue('$multiplayerLosses')),
+      ]),
+      _settingsStatBox([
+        _settingsStatLine(
+          'Arcade High Score',
+          _OscillatingHighScoreText(
+            value: arcadeHighScore,
+            color: GameVisuals.isTactile ? TactilePalette.sky : Colors.blueAccent,
+          ),
+        ),
+      ]),
+    ];
+  }
+
+  Widget _trialGalleryCard(TrialSpec spec) {
+    final id = trialCompletionId(spec);
+    final done = id != null && completedTrials.contains(id);
+    final fill = GameVisuals.isTactile
+        ? (done ? TactilePalette.trialCompleteFill : TactilePalette.softGrey)
+        : (done ? const Color(0xFF2E5E4E) : Colors.white12);
+    final textColor = GameVisuals.isTactile
+        ? TactilePalette.ink
+        : (done ? Colors.white : Colors.white70);
+    final labelStyle = TextStyle(
+      color: textColor,
+      fontFamily: GameVisuals.fontFamily,
+      fontSize: 10,
+      height: 1.1,
+      fontWeight: FontWeight.w700,
+    );
+    final label = Text.rich(
+      _trialLabelSpanFor(spec),
+      textAlign: TextAlign.center,
+      maxLines: 3,
+      overflow: TextOverflow.ellipsis,
+      style: labelStyle,
+    );
+    if (!done) {
+      if (!GameVisuals.isTactile) {
+        return Container(
+          key: ValueKey('trial-gallery-${id ?? spec.label}'),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+          decoration: BoxDecoration(
+            color: fill,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: Colors.white24),
+          ),
+          child: Center(child: label),
+        );
+      }
+      const depth = 3.0;
+      return CustomPaint(
+        key: ValueKey('trial-gallery-${id ?? spec.label}'),
+        painter: _TrialGalleryTilePainter(fill: fill, depth: depth),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(4, 5, 4, 5 + depth),
+          child: Center(child: label),
+        ),
+      );
+    }
+    final n = trialWinCounts[id] ?? 1;
+    return _TrialGalleryRevealTile(
+      key: ValueKey('trial-gallery-${id ?? spec.label}'),
+      fill: fill,
+      tactile: GameVisuals.isTactile,
+      label: label,
+      winsLabel: n == 1 ? '1 win' : '$n wins',
+      labelStyle: labelStyle,
+    );
+  }
+
+  Widget _buildTrialGalleryPane({required bool isMobile}) {
+    final specs = TrialSpec.allDistinct;
+    return GridView.builder(
+      key: const ValueKey('tactile-trial-gallery-grid'),
+      itemCount: specs.length,
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 4,
+        mainAxisSpacing: 8,
+        crossAxisSpacing: 8,
+        childAspectRatio: isMobile ? 0.92 : 1.05,
+      ),
+      itemBuilder: (context, i) => _trialGalleryCard(specs[i]),
     );
   }
 
@@ -9544,6 +10829,27 @@ void _instantPlayCard(int index) async {
           ),
         );
     bool cardbackLocked(String name) => !cardbackUnlocked(name);
+    Widget actionButton({
+      required Key key,
+      required String label,
+      required Color color,
+      required VoidCallback onPressed,
+    }) =>
+        Expanded(
+          child: TactileSlabButton(
+            key: key,
+            label: label,
+            color: color,
+            height: 42,
+            fontSize: 14,
+            depth: 5,
+            radius: 14,
+            outline: 3,
+            cssShine: true,
+            horizontalPadding: 8,
+            onPressed: onPressed,
+          ),
+        );
     return [
       const SizedBox(height: 6),
       TactileCheckRow(
@@ -9593,49 +10899,65 @@ void _instantPlayCard(int index) async {
       const SizedBox(height: 14),
       Row(
         children: [
-          Expanded(
-            child: TactileSlabButton(
-              key: const ValueKey('tactile-settings-guide'),
-              label: 'Player Guide',
-              color: TactilePalette.sky,
-              height: 42,
-              fontSize: 14,
-              depth: 5,
-              radius: 14,
-              outline: 3,
-              cssShine: true,
-              horizontalPadding: 8,
-              onPressed: () async {
-                setState(() => showSettings = false);
-                try {
-                  await launchUrl(
-                    Uri.parse('https://anthonyraad.github.io/8XGuide/'),
-                    mode: LaunchMode.externalApplication,
-                    webOnlyWindowName: '_blank',
-                  );
-                } catch (e) {
-                  debugPrint('Player Guide link failed: $e');
-                }
-              },
-            ),
+          actionButton(
+            key: const ValueKey('tactile-settings-stats'),
+            label: 'Stats',
+            color: TactilePalette.sky,
+            onPressed: () => setState(() => _settingsPane = _SettingsPane.stats),
           ),
           const SizedBox(width: 10),
-          Expanded(
-            child: TactileSlabButton(
-              key: const ValueKey('tactile-settings-set-name'),
-              label: 'Set Name',
-              color: TactilePalette.playLavender,
-              height: 42,
-              fontSize: 14,
-              depth: 5,
-              radius: 14,
-              outline: 3,
-              cssShine: true,
-              horizontalPadding: 8,
-              onPressed: _openSetNameFromSettings,
-            ),
+          actionButton(
+            key: const ValueKey('tactile-settings-gallery'),
+            label: 'Trial Gallery',
+            color: TactilePalette.playLavender,
+            onPressed: () => setState(() => _settingsPane = _SettingsPane.gallery),
           ),
         ],
+      ),
+      const SizedBox(height: 10),
+      Row(
+        children: [
+          actionButton(
+            key: const ValueKey('tactile-settings-guide'),
+            label: 'Player Guide',
+            color: TactilePalette.unlocksBlue,
+            onPressed: () async {
+              _closeSettings();
+              try {
+                await launchUrl(
+                  Uri.parse('https://anthonyraad.github.io/8XGuide/'),
+                  mode: LaunchMode.externalApplication,
+                  webOnlyWindowName: '_blank',
+                );
+              } catch (e) {
+                debugPrint('Player Guide link failed: $e');
+              }
+            },
+          ),
+          const SizedBox(width: 10),
+          actionButton(
+            key: const ValueKey('tactile-settings-set-name'),
+            label: 'Set Name',
+            color: TactilePalette.trialsViolet,
+            onPressed: _openSetNameFromSettings,
+          ),
+        ],
+      ),
+      const SizedBox(height: 10),
+      LayoutBuilder(
+        builder: (context, constraints) => TactileSlabButton(
+          key: const ValueKey('tactile-settings-leaderboard'),
+          label: 'Leaderboard',
+          color: TactilePalette.softGrey,
+          height: 42,
+          fontSize: 14,
+          depth: 5,
+          radius: 14,
+          outline: 3,
+          cssShine: true,
+          width: constraints.maxWidth.isFinite ? constraints.maxWidth : null,
+          onPressed: _openLeaderboardFromSettings,
+        ),
       ),
     ];
   }
@@ -9647,12 +10969,13 @@ void _instantPlayCard(int index) async {
       // cancel the open while a fetch is still in flight.
       _leaderboardEntries = null;
       showSettings = false;
+      _settingsPane = _SettingsPane.main;
       showLeaderboard = true;
     });
   }
 
   Future<void> _openSetNameFromSettings() async {
-    setState(() => showSettings = false);
+    _closeSettings();
     final newNick = await _showNicknameEntryDialog(
       initialNickname: arcadePlayerNickname ?? '',
       isEditing: true,
@@ -9667,22 +10990,39 @@ void _instantPlayCard(int index) async {
     }
   }
 
-  Widget _settingsShell({required bool isMobile, required Widget child, Widget? footer}) {
-    final maxW = MediaQuery.of(context).size.width - 40;
-    final width = (isMobile ? 320.0 : 420.0).clamp(0.0, maxW).toDouble();
+  Widget _settingsShell({
+    required bool isMobile,
+    required Widget child,
+    Widget? footer,
+    bool wide = false,
+  }) {
+    // Unlocks-style nearly full-bleed width when [wide] (Trial Gallery).
+    final maxW = MediaQuery.of(context).size.width - (wide ? (isMobile ? 32.0 : 56.0) : 40.0);
+    final width = (wide
+            ? maxW
+            : (isMobile ? 320.0 : 420.0))
+        .clamp(0.0, maxW)
+        .toDouble();
+    final maxH = MediaQuery.of(context).size.height * (wide ? 0.9 : 0.85);
     if (GameVisuals.isTactile) {
       // The Save slab is pinned under the scrolling controls, so a small phone
       // can never push it against (or past) the bottom edge of the panel.
+      // Trial Gallery expands and scrolls its own grid (title stays put).
       return TactilePanel(
         width: width,
-        maxHeight: MediaQuery.of(context).size.height * 0.85,
-        padding: const EdgeInsets.fromLTRB(16, 18, 16, 18),
+        maxHeight: maxH,
+        padding: EdgeInsets.fromLTRB(wide ? 14 : 16, 18, wide ? 14 : 16, 18),
         child: footer == null
-            ? SingleChildScrollView(child: child)
+            ? (wide
+                ? SizedBox(height: maxH - 36, child: child)
+                : SingleChildScrollView(child: child))
             : Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Flexible(child: SingleChildScrollView(child: child)),
+                  if (wide)
+                    Expanded(child: child)
+                  else
+                    Flexible(child: SingleChildScrollView(child: child)),
                   const SizedBox(height: 14),
                   footer,
                 ],
@@ -9691,13 +11031,19 @@ void _instantPlayCard(int index) async {
     }
     return Container(
       width: width,
+      constraints: BoxConstraints(maxHeight: maxH),
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: Colors.grey[900],
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: Colors.white12),
       ),
-      child: child,
+      child: wide
+          ? SizedBox(
+              height: maxH - 32,
+              child: child,
+            )
+          : child,
     );
   }
 
@@ -10496,6 +11842,17 @@ Widget build(BuildContext context) {
   HexedCard.rank = showInitialOverlay ? null : _activeHexedRank;
   CharmedCard.rank = showInitialOverlay ? null : _activeCharmedRank;
   ChaoticCard.rank = showInitialOverlay ? null : _activeChaoticRank;
+  if (showInitialOverlay) {
+    RushedCard.rank = null;
+    RushedCard.allOdds = false;
+    WingedCard.rank = null;
+    WingedCard.allEvens = false;
+  } else {
+    RushedCard.allOdds = _rushedOddsActive;
+    RushedCard.rank = _rushedOddsActive ? null : _activeRushedRank;
+    WingedCard.allEvens = _wingedEvensActive;
+    WingedCard.rank = _wingedEvensActive ? null : _activeWingedRank;
+  }
   final screenSize = MediaQuery.of(context).size;
   final screenWidth = screenSize.width;
   final screenHeight = screenSize.height;
@@ -11032,27 +12389,52 @@ Widget build(BuildContext context) {
           onVerticalDragUpdate: isInteractive && _swipingCardIndex == index
               ? (details) {
                   setState(() {
-                    _swipeTiltAmount = (_swipeTiltAmount - details.delta.dy / 60).clamp(0.0, 1.0);
+                    // Up (negative dy) builds positive tilt; down builds negative.
+                    _swipeTiltAmount =
+                        (_swipeTiltAmount - details.delta.dy / 60).clamp(-1.0, 1.0);
                   });
                 }
               : null,
-          onVerticalDragEnd: isInteractive
-              ? (details) {
-                  final willTrigger = details.primaryVelocity != null &&
-                      (details.primaryVelocity! < -300 || (details.primaryVelocity! > 300 && gameMode == 'arcade'));
-                  if (_swipingCardIndex == index && !willTrigger) {
+          onVerticalDragCancel: isInteractive
+              ? () {
+                  if (_swipingCardIndex == index) {
                     setState(() {
                       _swipingCardIndex = null;
                       _swipeTiltAmount = 0.0;
                     });
                   }
-                  if (details.primaryVelocity != null) {
-                    if (details.primaryVelocity! < -300) {
-                      handleSwipeUpToPlay(index);
-                    }
-                    else if (details.primaryVelocity! > 300 && gameMode == 'arcade') {
-                      _handleArcadeCardShuffle(index);
-                    }
+                }
+              : null,
+          onVerticalDragEnd: isInteractive
+              ? (details) {
+                  final velocity = details.primaryVelocity;
+                  final swipeUp = (velocity != null && velocity < -300) ||
+                      _swipeTiltAmount > 0.55;
+                  final swipeDown = (velocity != null && velocity > 300) ||
+                      _swipeTiltAmount < -0.55;
+                  final canWingedMulligan = swipeDown &&
+                      index < playerHand.length &&
+                      _handIndexIsWinged(index, forPlayer: true);
+                  final willTrigger = swipeUp ||
+                      (swipeDown &&
+                          (gameMode == 'arcade' || canWingedMulligan));
+                  // Always release the swipe latch so the next drag can re-arm,
+                  // including after a successful winged mulligan.
+                  if (_swipingCardIndex == index) {
+                    setState(() {
+                      _swipingCardIndex = null;
+                      _swipeTiltAmount = 0.0;
+                    });
+                  }
+                  if (!willTrigger) return;
+                  if (swipeUp) {
+                    handleSwipeUpToPlay(index);
+                  } else if (canWingedMulligan) {
+                    // Winged mulligan is independent of Arcade's once-per-turn
+                    // swipe-down shuffle — prefer it so neither consumes the other.
+                    _handleWingedCardMulligan(index);
+                  } else if (swipeDown && gameMode == 'arcade') {
+                    _handleArcadeCardShuffle(index);
                   }
                 }
               : null,
@@ -11101,12 +12483,14 @@ Widget build(BuildContext context) {
                     ..rotateY(-0.12 * _swipeAceAmount * _swipeAceDirection))
                   : Matrix4.identity(),
               child: Transform.translate(
-                offset: _swipingCardIndex == index && _swipeTiltAmount > 0
+                offset: _swipingCardIndex == index && _swipeTiltAmount != 0
                     ? Offset(0, -3 * _swipeTiltAmount)
                     : Offset.zero,
                 child: Transform(
-                  alignment: Alignment.bottomCenter,
-                  transform: _swipingCardIndex == index && _swipeTiltAmount > 0
+                  alignment: _swipeTiltAmount < 0
+                      ? Alignment.topCenter
+                      : Alignment.bottomCenter,
+                  transform: _swipingCardIndex == index && _swipeTiltAmount != 0
                       ? (Matrix4.identity()
                         ..setEntry(3, 2, 0.001)
                         ..rotateX(-0.12 * _swipeTiltAmount))
@@ -11132,14 +12516,14 @@ Widget build(BuildContext context) {
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(
                     color: isSelected
-                        ? GameVisuals.selectedCardBorder
+                        ? _playSelectionBorder
                         : Colors.transparent,
                     width: isSelected ? (GameVisuals.isTactile ? 3.5 : 2.5) : 0,
                   ),
                   boxShadow: (GameVisuals.isTactile && !isSelected) ? const <BoxShadow>[] : [
                     BoxShadow(
                       color: isSelected
-                          ? GameVisuals.selectedCardGlow
+                          ? _playSelectionGlow
                           : Colors.black.withOpacity(0.4),
                       blurRadius: isSelected ? 16 : 8,
                       offset: Offset(2, isSelected ? 8 : 4),
@@ -11157,7 +12541,7 @@ Widget build(BuildContext context) {
                     enabled: isPlayerTurn &&
                         (isBinaryCard(cardValue) ||
                             _climbAppliesTo(cardValue) ||
-                            _chaoticAppliesTo(cardValue)),
+                            _chaoticAppliesTo(cardValue, handIndex: index)),
                     child: AnimatedSwitcher(
                       duration: const Duration(milliseconds: 180),
                       switchInCurve: Curves.easeOut,
@@ -11175,7 +12559,9 @@ Widget build(BuildContext context) {
                         value: _handCardFace(cardValue, index),
                         isJoker: _handCardFace(cardValue, index) == 'jkr',
                         wearEquip: true,
-                        forceChaotic: _chaoticAppliesTo(cardValue),
+                        forceChaotic:
+                            _chaoticAppliesTo(cardValue, handIndex: index),
+                        arcadeGimmicks: _playerArcadeTagsAt(index),
                       ),
                     ),
                   ),
@@ -11532,23 +12918,53 @@ Widget build(BuildContext context) {
                           width: (TactileHomeButtonSpec.width(context, isMobile: isMobile) -
                                   TactileHomeButtonSpec.rowGap) /
                               2,
-                          child: TactileSlabButton(
-                            key: const ValueKey('tactile-home-arcade'),
-                            label: 'Arcade',
-                            color: TactilePalette.sky,
-                            textColor: TactilePalette.ink,
-                            height: TactileHomeButtonSpec.secondaryBody +
-                                TactileHomeButtonSpec.secondaryDepth,
-                            fontSize: TactileHomeButtonSpec.secondaryFont,
-                            depth: TactileHomeButtonSpec.secondaryDepth,
-                            radius: TactileHomeButtonSpec.radius,
-                            outline: TactileHomeButtonSpec.outline,
-                            cssShine: true,
-                            letterSpacing: TactileHomeButtonSpec.letterSpacing,
-                            labelTopNudge: TactileHomeButtonSpec.labelTopNudge,
-                            horizontalPadding: 8,
-                            // Same Arcade start as the long-press on the scissors.
-                            onPressed: _startArcadeMode,
+                          child: AnimatedBuilder(
+                            animation: _arcade3xShakeController,
+                            builder: (context, child) {
+                              final t = _arcade3xShakeController.value;
+                              final damp = (1.0 - t).clamp(0.0, 1.0);
+                              final shakeX =
+                                  t > 0 && t < 1 ? sin(t * pi * 5) * 1.6 * damp : 0.0;
+                              return Transform.translate(
+                                offset: Offset(shakeX, 0),
+                                child: child,
+                              );
+                            },
+                            child: GestureDetector(
+                              onHorizontalDragEnd: (details) {
+                                final v = details.primaryVelocity ?? 0;
+                                if (v > 220) {
+                                  _setTripledArcadeMode(true);
+                                } else if (v < -220) {
+                                  _setTripledArcadeMode(false);
+                                }
+                              },
+                              child: TactileSlabButton(
+                                key: const ValueKey('tactile-home-arcade'),
+                                label: _tripledArcadeMode ? '3X Arcade' : 'Arcade',
+                                color: _tripledArcadeMode
+                                    ? TactilePalette.arcade3xOrange
+                                    : TactilePalette.sky,
+                                splitColor: _tripledArcadeMode
+                                    ? TactilePalette.sky
+                                    : null,
+                                textColor: TactilePalette.ink,
+                                height: TactileHomeButtonSpec.secondaryBody +
+                                    TactileHomeButtonSpec.secondaryDepth,
+                                fontSize: _tripledArcadeMode
+                                    ? TactileHomeButtonSpec.secondaryFont - 1
+                                    : TactileHomeButtonSpec.secondaryFont,
+                                depth: TactileHomeButtonSpec.secondaryDepth,
+                                radius: TactileHomeButtonSpec.radius,
+                                outline: TactileHomeButtonSpec.outline,
+                                cssShine: true,
+                                letterSpacing: TactileHomeButtonSpec.letterSpacing,
+                                labelTopNudge: TactileHomeButtonSpec.labelTopNudge,
+                                horizontalPadding: 8,
+                                // Same Arcade start as the long-press on the scissors.
+                                onPressed: _startArcadeMode,
+                              ),
+                            ),
                           ),
                         ),
                       ],
@@ -11564,22 +12980,52 @@ Widget build(BuildContext context) {
                           width: (TactileHomeButtonSpec.width(context, isMobile: isMobile) -
                                   TactileHomeButtonSpec.rowGap) /
                               2,
-                          child: TactileSlabButton(
-                            key: const ValueKey('tactile-home-trials'),
-                            label: 'Trials',
-                            color: TactilePalette.trialsViolet,
-                            textColor: TactilePalette.ink,
-                            height: TactileHomeButtonSpec.secondaryBody +
-                                TactileHomeButtonSpec.secondaryDepth,
-                            fontSize: TactileHomeButtonSpec.secondaryFont,
-                            depth: TactileHomeButtonSpec.secondaryDepth,
-                            radius: TactileHomeButtonSpec.radius,
-                            outline: TactileHomeButtonSpec.outline,
-                            cssShine: true,
-                            letterSpacing: TactileHomeButtonSpec.letterSpacing,
-                            labelTopNudge: TactileHomeButtonSpec.labelTopNudge,
-                            horizontalPadding: 8,
-                            onPressed: () => _beginTrial(keepStreak: false),
+                          child: AnimatedBuilder(
+                            animation: _trials2xShakeController,
+                            builder: (context, child) {
+                              final t = _trials2xShakeController.value;
+                              final damp = (1.0 - t).clamp(0.0, 1.0);
+                              final shakeX =
+                                  t > 0 && t < 1 ? sin(t * pi * 5) * 1.6 * damp : 0.0;
+                              return Transform.translate(
+                                offset: Offset(shakeX, 0),
+                                child: child,
+                              );
+                            },
+                            child: GestureDetector(
+                              onHorizontalDragEnd: (details) {
+                                final v = details.primaryVelocity ?? 0;
+                                if (v > 220) {
+                                  _setDoubledTrialsMode(true);
+                                } else if (v < -220) {
+                                  _setDoubledTrialsMode(false);
+                                }
+                              },
+                              child: TactileSlabButton(
+                                key: const ValueKey('tactile-home-trials'),
+                                label: _doubledTrialsMode ? '3X Trials' : 'Trials',
+                                color: _doubledTrialsMode
+                                    ? TactilePalette.trials2xBlue
+                                    : TactilePalette.trialsViolet,
+                                splitColor: _doubledTrialsMode
+                                    ? TactilePalette.trialsViolet
+                                    : null,
+                                textColor: TactilePalette.ink,
+                                height: TactileHomeButtonSpec.secondaryBody +
+                                    TactileHomeButtonSpec.secondaryDepth,
+                                fontSize: _doubledTrialsMode
+                                    ? TactileHomeButtonSpec.secondaryFont - 1
+                                    : TactileHomeButtonSpec.secondaryFont,
+                                depth: TactileHomeButtonSpec.secondaryDepth,
+                                radius: TactileHomeButtonSpec.radius,
+                                outline: TactileHomeButtonSpec.outline,
+                                cssShine: true,
+                                letterSpacing: TactileHomeButtonSpec.letterSpacing,
+                                labelTopNudge: TactileHomeButtonSpec.labelTopNudge,
+                                horizontalPadding: 8,
+                                onPressed: () => _beginTrial(keepStreak: false),
+                              ),
+                            ),
                           ),
                         ),
                         SizedBox(
@@ -11710,13 +13156,7 @@ Widget build(BuildContext context) {
                   key: const ValueKey('tactile-home-settings'),
                   mark: '&',
                   tooltip: 'Settings',
-                  onPressed: (showSettings || showLeaderboard)
-                      ? null
-                      : () {
-                          setState(() {
-                            showSettings = true;
-                          });
-                        },
+                  onPressed: (showSettings || showLeaderboard) ? null : _openSettings,
                 ),
               ),
             ),
@@ -11747,9 +13187,7 @@ Widget build(BuildContext context) {
                       ? null
                       : () {
                           MenuSound.play();
-                          setState(() {
-                            showSettings = true;
-                          });
+                          _openSettings();
                         },
                   padding: EdgeInsets.zero,
                   constraints: const BoxConstraints(),
@@ -11772,7 +13210,7 @@ Widget build(BuildContext context) {
                         Positioned.fill(
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
-                            onTap: () => setState(() => showSettings = false),
+                            onTap: _closeSettings,
                           ),
                         ),
                       Center(
@@ -11781,12 +13219,28 @@ Widget build(BuildContext context) {
                               key: const ValueKey<String>('settings'),
                               child: _settingsShell(
                                 isMobile: isMobile,
+                                wide: _settingsPane == _SettingsPane.gallery,
                                 footer: GameVisuals.isTactile
                                     ? TactileSlabButton(
-                                        key: const ValueKey('tactile-settings-save'),
-                                        label: 'Save',
-                                        onPressed: () => setState(() => showSettings = false),
-                                        color: TactilePalette.playSeafoam,
+                                        key: ValueKey(
+                                          _settingsPane == _SettingsPane.main
+                                              ? 'tactile-settings-save'
+                                              : 'tactile-settings-back',
+                                        ),
+                                        label: _settingsPane == _SettingsPane.main
+                                            ? 'Save'
+                                            : 'Back',
+                                        onPressed: () {
+                                          if (_settingsPane == _SettingsPane.main) {
+                                            _closeSettings();
+                                          } else {
+                                            setState(() =>
+                                                _settingsPane = _SettingsPane.main);
+                                          }
+                                        },
+                                        color: _settingsPane == _SettingsPane.main
+                                            ? TactilePalette.playSeafoam
+                                            : TactilePalette.sky,
                                         textColor: TactilePalette.ink,
                                         height: 48,
                                         fontSize: 18,
@@ -11798,10 +13252,18 @@ Widget build(BuildContext context) {
                                       )
                                     : null,
                                 child: Column(
-                                mainAxisSize: MainAxisSize.min,
+                                mainAxisSize: _settingsPane == _SettingsPane.gallery
+                                    ? MainAxisSize.max
+                                    : MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
                         Text(
-                          'Settings',
+                          switch (_settingsPane) {
+                            _SettingsPane.main => 'Settings',
+                            _SettingsPane.stats => 'Stats',
+                            _SettingsPane.gallery =>
+                              'Trial Gallery (${completedTrials.intersection(kTrialCompletionIds).length}/${kTrialCompletionIds.length})',
+                          },
                           style: TextStyle(
                             fontFamily: GameVisuals.fontFamily,
                             fontSize: 22,
@@ -11810,55 +13272,12 @@ Widget build(BuildContext context) {
                           ),
                         ),
                         const SizedBox(height: 16),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceAround,
-                          children: [
-                            Flexible(child: Column(
-                              children: [
-                                _settingsStat('Sharp Wins:', '$totalWins'),
-                                const SizedBox(height: 8),
-                                _settingsStat('Trial Wins:', '$trialWins'),
-                              ],
-                            )),
-                            Flexible(child: Column(
-                              children: [
-                                _settingsStat('Sharp Streak:', '$highScore'),
-                                const SizedBox(height: 8),
-                                _settingsStat('Trial Streak:', '$trialBestStreak'),
-                              ],
-                            )),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                'High Score:',
-                                style: TextStyle(
-                                  color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white,
-                                  fontFamily: GameVisuals.fontFamily,
-                                  fontSize: 12,
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              _OscillatingHighScoreText(value: arcadeHighScore, color: GameVisuals.isTactile ? TactilePalette.sky : Colors.blueAccent),
-                            ],
+                        if (_settingsPane == _SettingsPane.stats) ..._buildSettingsStatsPane(),
+                        if (_settingsPane == _SettingsPane.gallery)
+                          Expanded(
+                            child: _buildTrialGalleryPane(isMobile: isMobile),
                           ),
-                        ),
-                        const SizedBox(height: 8),
-                        TextButton(
-                          onPressed: menuTap(_openLeaderboardFromSettings),
-                          child: Text(
-                            '> Leaderboard <',
-                            style: TextStyle(
-                              color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white70,
-                              fontFamily: GameVisuals.fontFamily,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ),
+                        if (_settingsPane == _SettingsPane.main) ...[
                         if (GameVisuals.isTactile) ..._buildTactileSettingsControls() else ...[
                         const SizedBox(height: 16),
                         CheckboxListTile(
@@ -12022,10 +13441,41 @@ Widget build(BuildContext context) {
                           ],
                         ),
                         const SizedBox(height: 8),
+                        TextButton(
+                          key: const ValueKey('classic-settings-stats'),
+                          onPressed: () {
+                            MenuSound.play();
+                            setState(() => _settingsPane = _SettingsPane.stats);
+                          },
+                          child: Text(
+                            'Stats',
+                            style: TextStyle(
+                              color: Colors.lightBlueAccent,
+                              fontFamily: GameVisuals.fontFamily,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          key: const ValueKey('classic-settings-gallery'),
+                          onPressed: () {
+                            MenuSound.play();
+                            setState(() => _settingsPane = _SettingsPane.gallery);
+                          },
+                          child: Text(
+                            'Trial Gallery',
+                            style: TextStyle(
+                              color: Colors.purpleAccent,
+                              fontFamily: GameVisuals.fontFamily,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 4),
                         TextButton.icon(
                           onPressed: () async {
                             MenuSound.play();
-                            setState(() => showSettings = false);
+                            _closeSettings();
                             try {
                               await launchUrl(
                                 Uri.parse('https://anthonyraad.github.io/8XGuide/'),
@@ -12037,51 +13487,60 @@ Widget build(BuildContext context) {
                           label: Text(
                             'Player Guide',
                             style: TextStyle(
-                              color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white70,
+                              color: Colors.white70,
                               fontFamily: GameVisuals.fontFamily,
                               fontSize: 12,
                             ),
                           ),
                         ),
-                        const SizedBox(height: 8),
+                        const SizedBox(height: 4),
                         TextButton(
                           onPressed: () async {
                             MenuSound.play();
-                            setState(() => showSettings = false);
-                            final newNick = await _showNicknameEntryDialog(
-                              initialNickname: arcadePlayerNickname ?? '',
-                              isEditing: true,
-                            );
-                            if (!mounted || newNick == null) return;
-                            final oldNick = arcadePlayerNickname ?? '';
-                            if (newNick.isNotEmpty) {
-                              await _saveArcadePlayerNickname(newNick);
-                              if (oldNick.isNotEmpty && newNick != oldNick) {
-                                await _updateNicknameInLeaderboard(oldNick, newNick);
-                              }
-                            }
+                            await _openSetNameFromSettings();
                           },
                           child: Text(
                             'Set Name',
                             style: TextStyle(
-                              color: GameVisuals.isTactile ? TactilePalette.ink : Colors.white70,
+                              color: Colors.white70,
+                              fontFamily: GameVisuals.fontFamily,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          key: const ValueKey('classic-settings-leaderboard'),
+                          onPressed: menuTap(_openLeaderboardFromSettings),
+                          child: Text(
+                            'Leaderboard',
+                            style: TextStyle(
+                              color: Colors.white54,
                               fontFamily: GameVisuals.fontFamily,
                               fontSize: 12,
                             ),
                           ),
                         ),
                         ],
+                        ],
                         if (!GameVisuals.isTactile) ...[
                           const SizedBox(height: 8),
                           Row(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
+                              if (_settingsPane != _SettingsPane.main)
+                                IconButton(
+                                  onPressed: () {
+                                    MenuSound.play();
+                                    setState(() => _settingsPane = _SettingsPane.main);
+                                  },
+                                  icon: const Icon(Icons.arrow_back),
+                                  color: Colors.white,
+                                  tooltip: 'Back',
+                                ),
                               IconButton(
                                 onPressed: () {
                                   MenuSound.play();
-                                  setState(() {
-                                    showSettings = false;
-                                  });
+                                  _closeSettings();
                                 },
                                 icon: const Icon(Icons.save),
                                 color: Colors.white,
@@ -12131,8 +13590,8 @@ Widget build(BuildContext context) {
             // Persistent Exit button (visible except when on initial overlay or tutorial)
 if (!showInitialOverlay && !isTutorialActive)
   Positioned(
-    // Nudge slightly to vertically align with the win-streak widget
-    bottom: isMobile ? (GameVisuals.isTactile ? 12 : 20) : 32,
+    // Same bottom inset as the win-streak widget so the corners stay level.
+    bottom: isMobile ? 30 : 40,
     left: isMobile ? 14 : 30,
     child: GameVisuals.isTactile
         ? TactileIconSlab(
@@ -12712,10 +14171,16 @@ class AnimatedModifierCard extends StatefulWidget {
   final bool isMobile;
   final bool isSmallPhone;
   final bool isSelected;
+  final Color? selectedBorderColor;
   final String? cardBackAsset;
 
   /// Position in the row, left to right. Staggers the opening flip.
   final int flipIndex;
+
+  /// When false, show the face immediately (remounts must not re-play the deal flip).
+  final bool playEntranceFlip;
+
+  final VoidCallback? onEntranceFlipComplete;
 
   const AnimatedModifierCard({
     super.key,
@@ -12726,8 +14191,11 @@ class AnimatedModifierCard extends StatefulWidget {
     required this.isMobile,
     this.isSmallPhone = false,
     this.isSelected = false,
+    this.selectedBorderColor,
     this.cardBackAsset,
     this.flipIndex = 0,
+    this.playEntranceFlip = true,
+    this.onEntranceFlipComplete,
   });
 
   @override
@@ -12750,6 +14218,15 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
     _flipAnimation = Tween<double>(begin: 0.0, end: pi).animate(
       CurvedAnimation(parent: _controller, curve: Curves.easeInOut),
     );
+    if (!widget.playEntranceFlip) {
+      _controller.value = 1.0;
+      return;
+    }
+    _controller.addStatusListener((status) {
+      if (status == AnimationStatus.completed) {
+        widget.onEntranceFlipComplete?.call();
+      }
+    });
     // Left-most card turns first; each one after follows a hair later.
     Future.delayed(Duration(milliseconds: 200 + widget.flipIndex * 70), () {
       if (mounted) _controller.forward();
@@ -12786,6 +14263,12 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
         return 'assets/images/upsizemod_icon.png';
       case 'downscale':
         return 'assets/images/downsizemod_icon.png';
+      case '±0.5':
+        return 'assets/images/-halfmod.png';
+      case '±1':
+        return 'assets/images/+1mod.png';
+      case '±2':
+        return 'assets/images/+3mod.png';
       default:
         return 'assets/images/rewindmod.png'; // fallback
     }
@@ -12819,6 +14302,16 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
   }
 
   Widget _buildBackCard() {
+    final back = widget.cardBackAsset ?? CardWidget.defaultCardBackAsset;
+    // Trial backs have no classic PNG — always paint the tactile gem.
+    final Widget art = (GameVisuals.isTactile || !cardbackHasClassicPng(back))
+        ? TactileCardBack(asset: back)
+        : Image.asset(
+            back,
+            fit: BoxFit.cover,
+            width: double.infinity,
+            height: double.infinity,
+          );
     return Tooltip(
       message: "Modifier Card",
       child: Container(
@@ -12834,14 +14327,7 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
         ),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(6),
-          child: GameVisuals.isTactile
-              ? TactileCardBack(asset: widget.cardBackAsset ?? CardWidget.defaultCardBackAsset)
-              : Image.asset(
-            widget.cardBackAsset ?? CardWidget.defaultCardBackAsset,
-            fit: BoxFit.cover,
-            width: double.infinity,
-            height: double.infinity,
-          ),
+          child: art,
         ),
       ),
     );
@@ -12853,7 +14339,7 @@ class _AnimatedModifierCardState extends State<AnimatedModifierCard>
     Color borderColor = widget.used
         ? Colors.grey[600]!
         : (widget.isSelected
-            ? GameVisuals.modifierSelectedBorder
+            ? (widget.selectedBorderColor ?? GameVisuals.modifierSelectedBorder)
             : (isDisabled
                 ? GameVisuals.modifierDisabledBorder
                 : GameVisuals.modifierBorder));
@@ -13257,6 +14743,67 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
         onClose: widget.onClose,
       );
     }
+    final listMaxH = MediaQuery.of(context).size.height * 0.7 - 140;
+    final Widget body;
+    if (_loading) {
+      body = const Padding(
+        padding: EdgeInsets.symmetric(vertical: 24),
+        child: Center(
+          child: SizedBox(
+            height: 36,
+            width: 36,
+            child: CircularProgressIndicator(color: _cyan),
+          ),
+        ),
+      );
+    } else if (_entries.isEmpty) {
+      body = const Padding(
+        padding: EdgeInsets.symmetric(vertical: 24),
+        child: Text(
+          'No scores yet',
+          style: TextStyle(
+            fontFamily: GameVisuals.fontFamily,
+            fontSize: 16,
+            color: Colors.white70,
+          ),
+        ),
+      );
+    } else {
+      body = ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: listMaxH.clamp(120.0, double.infinity)),
+        child: ListView.builder(
+          shrinkWrap: true,
+          itemCount: _entries.length,
+          itemBuilder: (context, i) {
+            final e = _entries[i];
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    '#${i + 1}  ${e['playerName']}',
+                    style: const TextStyle(
+                      fontFamily: GameVisuals.fontFamily,
+                      fontSize: 16,
+                      color: Colors.white,
+                    ),
+                  ),
+                  Text(
+                    '${e['score']}',
+                    style: const TextStyle(
+                      fontFamily: GameVisuals.fontFamily,
+                      fontSize: 16,
+                      color: Colors.white,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      );
+    }
     return GestureDetector(
       onTap: () {},
       child: Container(
@@ -13276,9 +14823,9 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(
+                  const Text(
                     'High Scores',
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontFamily: GameVisuals.fontFamily,
                       fontSize: 22,
                       fontWeight: FontWeight.bold,
@@ -13286,54 +14833,7 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
                     ),
                   ),
                   const SizedBox(height: 16),
-                  Flexible(
-                    child: _loading
-                        ? const Center(
-                            child: CircularProgressIndicator(color: _cyan),
-                          )
-                        : _entries.isEmpty
-                            ? const Center(
-                                child: Text(
-                                  'No scores yet',
-                                  style: TextStyle(
-                                    fontFamily: GameVisuals.fontFamily,
-                                    fontSize: 16,
-                                    color: Colors.white70,
-                                  ),
-                                ),
-                              )
-                            : ListView.builder(
-                                shrinkWrap: true,
-                                itemCount: _entries.length,
-                                itemBuilder: (context, i) {
-                                  final e = _entries[i];
-                                  return Padding(
-                                    padding: const EdgeInsets.symmetric(vertical: 6),
-                                    child: Row(
-                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                      children: [
-                                        Text(
-                                          '#${i + 1}  ${e['playerName']}',
-                                          style: const TextStyle(
-                                            fontFamily: GameVisuals.fontFamily,
-                                            fontSize: 16,
-                                            color: Colors.white,
-                                          ),
-                                        ),
-                                        Text(
-                                          '${e['score']}',
-                                          style: const TextStyle(
-                                            fontFamily: GameVisuals.fontFamily,
-                                            fontSize: 16,
-                                            color: Colors.white,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  );
-                                },
-                              ),
-                  ),
+                  body,
                   const SizedBox(height: 16),
                   TextButton(
                     onPressed: menuTap(widget.onClose),
@@ -14434,6 +15934,192 @@ class _PrizeWinShineState extends State<_PrizeWinShine>
       },
     );
   }
+}
+
+/// Completed gallery tile: press like a slab, then shrink the label out and
+/// scale the win count in (tap again to flip back).
+class _TrialGalleryRevealTile extends StatefulWidget {
+  const _TrialGalleryRevealTile({
+    super.key,
+    required this.fill,
+    required this.tactile,
+    required this.label,
+    required this.winsLabel,
+    required this.labelStyle,
+  });
+
+  final Color fill;
+  final bool tactile;
+  final Widget label;
+  final String winsLabel;
+  final TextStyle labelStyle;
+
+  @override
+  State<_TrialGalleryRevealTile> createState() => _TrialGalleryRevealTileState();
+}
+
+class _TrialGalleryRevealTileState extends State<_TrialGalleryRevealTile>
+    with TickerProviderStateMixin {
+  static const _depth = 3.0;
+
+  late final AnimationController _press = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 300),
+  );
+  late final AnimationController _textScale = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 90),
+    value: 1,
+  );
+
+  bool _showingWins = false;
+  bool _busy = false;
+  bool _down = false;
+
+  @override
+  void dispose() {
+    _press.dispose();
+    _textScale.dispose();
+    super.dispose();
+  }
+
+  Future<void> _onTap() async {
+    if (_busy) return;
+    _busy = true;
+    MenuSound.play();
+    _press.forward(from: 0);
+    try {
+      await _textScale.animateTo(0, curve: Curves.easeIn);
+      if (!mounted) return;
+      setState(() => _showingWins = !_showingWins);
+      await _textScale.animateTo(1, curve: Curves.easeOutBack);
+    } finally {
+      if (mounted) _busy = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final wins = Text(
+      widget.winsLabel,
+      textAlign: TextAlign.center,
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      style: widget.labelStyle.copyWith(fontSize: 12),
+    );
+    final face = AnimatedBuilder(
+      animation: _textScale,
+      builder: (context, _) {
+        return Transform.scale(
+          scale: _textScale.value.clamp(0.0, 1.2),
+          child: _showingWins ? wins : widget.label,
+        );
+      },
+    );
+
+    if (!widget.tactile) {
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _onTap,
+        child: AnimatedBuilder(
+          animation: _press,
+          builder: (context, child) {
+            final pose = _press.isAnimating
+                ? tactilePressPose(_press.value)
+                : (sx: 1.0, sy: 1.0, press: _down ? 0.5 : 0.0, lift: 0.0);
+            return Transform.translate(
+              offset: Offset(0, -pose.lift),
+              child: Transform(
+                alignment: Alignment.center,
+                transform: Matrix4.diagonal3Values(pose.sx, pose.sy, 1),
+                child: child,
+              ),
+            );
+          },
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+            decoration: BoxDecoration(
+              color: widget.fill,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.white24),
+            ),
+            child: Center(child: face),
+          ),
+        ),
+      );
+    }
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: (_) => setState(() => _down = true),
+      onTapCancel: () => setState(() => _down = false),
+      onTapUp: (_) => setState(() => _down = false),
+      onTap: _onTap,
+      child: AnimatedBuilder(
+        animation: Listenable.merge([_press, _textScale]),
+        builder: (context, _) {
+          final pose = _press.isAnimating
+              ? tactilePressPose(_press.value)
+              : (sx: 1.0, sy: 1.0, press: _down ? 0.55 : 0.0, lift: 0.0);
+          return Transform.translate(
+            offset: Offset(0, -pose.lift),
+            child: Transform(
+              alignment: Alignment.bottomCenter,
+              transform: Matrix4.diagonal3Values(pose.sx, pose.sy, 1),
+              child: CustomPaint(
+                painter: _TrialGalleryTilePainter(
+                  fill: widget.fill,
+                  depth: _depth,
+                  press: pose.press,
+                ),
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    4,
+                    5 + _depth * pose.press,
+                    4,
+                    5 + _depth * (1 - pose.press),
+                  ),
+                  child: Center(
+                    child: Transform.scale(
+                      scale: _textScale.value.clamp(0.0, 1.2),
+                      child: _showingWins ? wins : widget.label,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Glossed trial-gallery tile: same slab + cel bands as Unlocks faces.
+class _TrialGalleryTilePainter extends CustomPainter {
+  _TrialGalleryTilePainter({required this.fill, this.depth = 3, this.press = 0});
+
+  final Color fill;
+  final double depth;
+  final double press;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    TactilePalette.paintSlab(
+      canvas,
+      size,
+      fill: fill,
+      radius: 12,
+      outline: 2.5,
+      depth: depth,
+      press: press,
+      cssAngle: true,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _TrialGalleryTilePainter old) =>
+      old.fill != fill || old.depth != depth || old.press != press;
 }
 
 class _ShinePainter extends CustomPainter {

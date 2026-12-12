@@ -16,7 +16,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('trial rules', () {
-    test('playmat recolors join the rotation only while they are on', () {
+    test('playmat recolors join that composition slot without breaking the sequence', () {
       final base = List<String>.of(GameVisuals.playmats);
       var backgrounds = List<String>.of(base);
       var index = 0;
@@ -33,10 +33,12 @@ void main() {
         index = next.index;
       }
 
+      // Recolor index 2 is a variant of composition 2 (playmat3).
       final extra = GameVisuals.playmatRecolors[2];
-      final seen = <String>{};
+      expect(playmatCompositionIndex(extra), 2);
+      final seenAtSlot2 = <String>{};
       backgrounds = List<String>.of(base);
-      index = 0;
+      index = 1; // next advance lands on composition 2
       for (var step = 0; step < 40; step++) {
         final next = advancePlaymat(
           backgrounds: backgrounds,
@@ -45,22 +47,33 @@ void main() {
           random: Random(step),
         );
         expect(next.backgrounds, [...base, extra]);
-        expect(next.backgrounds[next.index], isNot(backgrounds[index]));
-        seen.add(next.backgrounds[next.index]);
+        expect(playmatCompositionIndex(next.backgrounds[next.index]), 2);
+        seenAtSlot2.add(next.backgrounds[next.index]);
+        // Keep parking on composition 1 so every step re-rolls slot 2.
         backgrounds = next.backgrounds;
-        index = next.index;
+        index = backgrounds.indexOf(base[1]);
       }
-      expect(seen, contains(extra));
-      expect(seen, containsAll(base));
-      expect(kTrialCompletionIds, hasLength(108));
+      expect(seenAtSlot2, {base[2], extra});
+
+      // Other slots still advance in order and stay on their base art.
+      backgrounds = List<String>.of(base);
+      index = 2;
+      final next3 = advancePlaymat(
+        backgrounds: backgrounds,
+        currentIndex: index,
+        enabledRecolors: {extra},
+        random: Random(0),
+      );
+      expect(next3.backgrounds[next3.index], base[3]);
     });
 
     test('a match can show a recolor only the other player has unlocked', () {
       final theirsOnly = GameVisuals.playmatRecolors[4];
+      expect(playmatCompositionIndex(theirsOnly), 4);
       final shared = {theirsOnly};
-      final seen = <String>{};
+      final seenAtSlot4 = <String>{};
       var backgrounds = List<String>.of(GameVisuals.playmats);
-      var index = 0;
+      var index = 3; // next advance lands on composition 4
       for (var step = 0; step < 40; step++) {
         final next = advancePlaymat(
           backgrounds: backgrounds,
@@ -68,11 +81,13 @@ void main() {
           enabledRecolors: shared,
           random: Random(step),
         );
-        seen.add(next.backgrounds[next.index]);
+        expect(playmatCompositionIndex(next.backgrounds[next.index]), 4);
+        seenAtSlot4.add(next.backgrounds[next.index]);
         backgrounds = next.backgrounds;
-        index = next.index;
+        index = backgrounds.indexOf(GameVisuals.playmats[3]);
       }
-      expect(seen, contains(theirsOnly));
+      expect(seenAtSlot4, contains(theirsOnly));
+      expect(seenAtSlot4, contains(GameVisuals.playmats[4]));
 
       final shown = playmatShowing(theirsOnly);
       expect(shown.backgrounds[shown.index], theirsOnly);
@@ -90,7 +105,17 @@ void main() {
         expect(spec.label.trim(), isNotEmpty);
         expect(spec.label.length, lessThan(28));
       }
-      if (kForceChaoticTrialsOnly) {
+      if (forceRushedOddsWingedEvensOnly) {
+        expect(seen, {TrialKind.rushedOdds, TrialKind.wingedEvens});
+        expect(
+          seen.map((k) => TrialSpec(k).label).toSet(),
+          {'Rushed Odds', 'Winged Evens'},
+        );
+      } else if (forceWingedTrialsOnly) {
+        expect(seen, {TrialKind.winged});
+      } else if (kForceOneStockTrialsOnly) {
+        expect(seen, {TrialKind.oneStock, TrialKind.xsMods});
+      } else if (kForceChaoticTrialsOnly) {
         expect(seen, {TrialKind.chaotic});
       } else if (kForceExclusiveModTrialsOnly) {
         expect(seen, {TrialKind.modifierPoint});
@@ -104,17 +129,8 @@ void main() {
             TrialKind.descendingEvens,
           },
         );
-      } else if (kForceBinaryTrialsOnly) {
-        expect(
-          seen,
-          {
-            TrialKind.binary,
-            TrialKind.ascendingOdds,
-            TrialKind.ascendingEvens,
-            TrialKind.descendingOdds,
-            TrialKind.descendingEvens,
-          },
-        );
+      } else if (forceBinaryTrialsOnly) {
+        expect(seen, {TrialKind.binary});
       } else if (kForceXlTrialsOnly) {
         expect(seen, {TrialKind.xlMods, TrialKind.xlCards});
       } else {
@@ -122,11 +138,14 @@ void main() {
       }
     });
 
-    test('opening-run rolls never pick 20s countdown or 2s', () {
-      if (kForceChaoticTrialsOnly ||
+    test('opening-run rolls never pick 20s countdown, 2s, or 1 stock', () {
+      if (forceRushedOddsWingedEvensOnly ||
+          forceWingedTrialsOnly ||
+          kForceOneStockTrialsOnly ||
+          kForceChaoticTrialsOnly ||
           kForceExclusiveModTrialsOnly ||
           kForceClimbTrialsOnly ||
-          kForceBinaryTrialsOnly ||
+          forceBinaryTrialsOnly ||
           kForceXlTrialsOnly) {
         return;
       }
@@ -139,12 +158,121 @@ void main() {
       }
       expect(seen, isNot(contains(TrialKind.countdown20)));
       expect(seen, isNot(contains(TrialKind.twoSeconds)));
+      expect(seen, isNot(contains(TrialKind.oneStock)));
       // Still reachable after the opening game.
       final later = <TrialKind>{};
       for (var i = 0; i < 2000; i++) {
         later.add(TrialSpec.roll(random).kind);
       }
-      expect(later, containsAll([TrialKind.countdown20, TrialKind.twoSeconds]));
+      expect(
+        later,
+        containsAll([TrialKind.countdown20, TrialKind.twoSeconds, TrialKind.oneStock]),
+      );
+    });
+
+    test('2X pairs only combine compatible trials', () {
+      expect(
+        trialsCompatible(
+          const TrialSpec(TrialKind.fourSeconds),
+          const TrialSpec(TrialKind.highs),
+        ),
+        isTrue,
+      );
+      expect(
+        trialsCompatible(
+          const TrialSpec(TrialKind.twoSeconds),
+          const TrialSpec(TrialKind.threeSeconds),
+        ),
+        isFalse,
+      );
+      expect(
+        trialsCompatible(
+          const TrialSpec(TrialKind.hexed, card: '7'),
+          const TrialSpec(TrialKind.charmed, card: '5'),
+        ),
+        isFalse,
+      );
+      expect(
+        trialsCompatible(
+          const TrialSpec(TrialKind.noModifiers),
+          const TrialSpec(TrialKind.finishWithMod),
+        ),
+        isFalse,
+      );
+      expect(
+        trialsCompatible(
+          const TrialSpec(TrialKind.doublesOnly),
+          const TrialSpec(TrialKind.finishByMatching),
+        ),
+        isFalse,
+      );
+      expect(
+        trialsCompatible(
+          const TrialSpec(TrialKind.threeCardHand),
+          const TrialSpec(TrialKind.oneStock),
+        ),
+        isTrue,
+      );
+      final random = Random(42);
+      for (var i = 0; i < 40; i++) {
+        final pair = TrialSpec.roll2x(random);
+        expect(trialsCompatible(pair.$1, pair.$2), isTrue, reason: '${pair.$1.label} + ${pair.$2.label}');
+        expect(pair.$1.kind, isNot(pair.$2.kind));
+      }
+    });
+
+    test('2X triples only combine mutually compatible trials', () {
+      expect(
+        trialsMutuallyCompatible([
+          const TrialSpec(TrialKind.threeCardHand),
+          const TrialSpec(TrialKind.highs),
+          const TrialSpec(TrialKind.fourSeconds),
+        ]),
+        isTrue,
+      );
+      expect(
+        trialsMutuallyCompatible([
+          const TrialSpec(TrialKind.fourSeconds),
+          const TrialSpec(TrialKind.highs),
+          const TrialSpec(TrialKind.twoSeconds),
+        ]),
+        isFalse,
+      );
+      final random = Random(7);
+      for (var i = 0; i < 40; i++) {
+        final trio = TrialSpec.roll3x(random);
+        expect(
+          trialsMutuallyCompatible([trio.$1, trio.$2, trio.$3]),
+          isTrue,
+          reason: '${trio.$1.label} + ${trio.$2.label} + ${trio.$3.label}',
+        );
+        expect({trio.$1.kind, trio.$2.kind, trio.$3.kind}, hasLength(3));
+      }
+    });
+
+    test('gallery order is easier to harder with categories together and 1-stock last', () {
+      final specs = TrialSpec.allDistinct;
+      expect(specs, hasLength(kTrialCompletionIds.length));
+      expect(specs.map(trialCompletionId).toSet(), kTrialCompletionIds);
+      expect(specs.first.kind, TrialKind.noModifiers);
+      expect(specs.last.kind, TrialKind.oneStock);
+      // Turn clocks and stocks stay grouped easy → hard.
+      final kinds = specs.map((s) => s.kind).toList();
+      expect(kinds.indexOf(TrialKind.fourSeconds), lessThan(kinds.indexOf(TrialKind.threeSeconds)));
+      expect(kinds.indexOf(TrialKind.threeSeconds), lessThan(kinds.indexOf(TrialKind.twoSeconds)));
+      expect(kinds.indexOf(TrialKind.fourStocks), lessThan(kinds.indexOf(TrialKind.twoStocks)));
+      expect(kinds.indexOf(TrialKind.twoStocks), lessThan(kinds.indexOf(TrialKind.oneStock)));
+      expect(kinds.indexOf(TrialKind.countdown), lessThan(kinds.indexOf(TrialKind.countdown25)));
+      expect(kinds.indexOf(TrialKind.countdown25), lessThan(kinds.indexOf(TrialKind.countdown20)));
+      // Card gimmick categories: charmed → hexed → binary → chaotic → rushed → winged → 1-stock.
+      expect(kinds.indexOf(TrialKind.charmed), lessThan(kinds.indexOf(TrialKind.hexed)));
+      expect(kinds.indexOf(TrialKind.hexed), lessThan(kinds.indexOf(TrialKind.binary)));
+      expect(kinds.indexOf(TrialKind.binary), lessThan(kinds.indexOf(TrialKind.chaotic)));
+      expect(kinds.indexOf(TrialKind.chaotic), lessThan(kinds.indexOf(TrialKind.rushed)));
+      expect(kinds.indexOf(TrialKind.rushed), lessThan(kinds.indexOf(TrialKind.winged)));
+      expect(kinds.indexOf(TrialKind.winged), lessThan(kinds.indexOf(TrialKind.rushedOdds)));
+      expect(kinds.indexOf(TrialKind.rushedOdds), lessThan(kinds.indexOf(TrialKind.wingedEvens)));
+      expect(kinds.indexOf(TrialKind.wingedEvens), lessThan(kinds.indexOf(TrialKind.oneStock)));
     });
 
     test('roll picks uniformly across every distinct trial id', () {
@@ -153,6 +281,35 @@ void main() {
         TrialSpec.allDistinct.map(trialCompletionId).toSet(),
         kTrialCompletionIds,
       );
+      if (forceRushedOddsWingedEvensOnly) {
+        final seen = <String>{};
+        final random = Random(7);
+        for (var i = 0; i < 40; i++) {
+          seen.add(trialCompletionId(TrialSpec.roll(random))!);
+        }
+        expect(seen, {'rushedOdds', 'wingedEvens'});
+        return;
+      }
+      if (forceWingedTrialsOnly) {
+        final seen = <String>{};
+        final random = Random(7);
+        for (var i = 0; i < 120; i++) {
+          seen.add(trialCompletionId(TrialSpec.roll(random))!);
+        }
+        expect(seen, {
+          for (final rank in TrialSpec.uniqueCardRanks) 'winged:$rank',
+        });
+        return;
+      }
+      if (kForceOneStockTrialsOnly) {
+        final seen = <TrialKind>{};
+        final random = Random(7);
+        for (var i = 0; i < 40; i++) {
+          seen.add(TrialSpec.roll(random).kind);
+        }
+        expect(seen, {TrialKind.oneStock, TrialKind.xsMods});
+        return;
+      }
       if (kForceChaoticTrialsOnly) {
         final seen = <String>{};
         final random = Random(7);
@@ -196,22 +353,13 @@ void main() {
         );
         return;
       }
-      if (kForceBinaryTrialsOnly) {
+      if (forceBinaryTrialsOnly) {
         final seen = <TrialKind>{};
         final random = Random(7);
         for (var i = 0; i < 80; i++) {
           seen.add(TrialSpec.roll(random).kind);
         }
-        expect(
-          seen,
-          {
-            TrialKind.binary,
-            TrialKind.ascendingOdds,
-            TrialKind.ascendingEvens,
-            TrialKind.descendingOdds,
-            TrialKind.descendingEvens,
-          },
-        );
+        expect(seen, {TrialKind.binary});
         return;
       }
       if (kForceXlTrialsOnly) {
@@ -226,13 +374,14 @@ void main() {
       final seen = <String>{};
       final counts = <String, int>{};
       final random = Random(7);
-      for (var i = 0; i < 3000; i++) {
+      // ~124 distinct trials → ~32 hits each in 4000 rolls.
+      for (var i = 0; i < 4000; i++) {
         final id = trialCompletionId(TrialSpec.roll(random))!;
         seen.add(id);
         counts[id] = (counts[id] ?? 0) + 1;
       }
       expect(seen, kTrialCompletionIds);
-      // Uniform over 108 ≈ 28 hits in 3000. Specific mods/cards must not be rare.
+      // Specific mods/cards must not be rare relative to base kinds.
       expect(counts['point:+3'], greaterThan(12));
       expect(counts['finish:7'], greaterThan(12));
       expect(counts['noModifiers'], greaterThan(12));
@@ -331,8 +480,14 @@ void main() {
       expect(trialClockSeconds(TrialKind.noModifiers), 6);
       expect(opponentStockCount(TrialKind.twoStocks), 2);
       expect(opponentStockCount(TrialKind.fourStocks), 4);
+      expect(opponentStockCount(TrialKind.oneStock), 1);
       expect(playerStockCount(TrialKind.fourStocks), 4);
+      expect(playerStockCount(TrialKind.oneStock), isNull);
       expect(playerStockCount(TrialKind.twoStocks), isNull);
+      expect(const TrialSpec(TrialKind.oneStock).label, '1 stock');
+      expect(modifierLabel('shield'), 'Shield');
+      expect(isAttachableModifier('shield'), isTrue);
+      expect(isValueModifier('shield'), isFalse);
       expect(trialModifierCount(TrialKind.fourStocks), 4);
       expect(scoreWithModCharges('mulligan'), 4);
       expect(scoreWithModCharges('2x'), 3);
@@ -380,7 +535,60 @@ void main() {
       expect(const TrialSpec(TrialKind.modifierPoint, modifier: 'copycat').label, 'Score with Copycat');
       expect(const TrialSpec(TrialKind.modifierPoint, modifier: '±4').label, 'Score with ±4');
       expect(trialCompletionId(const TrialSpec(TrialKind.modifierPoint, modifier: 'downscale')), 'point:downscale');
-      expect(inversionIdForCompletedTrial(const TrialSpec(TrialKind.modifierPoint, modifier: 'upscale')), isNull);
+      expect(inversionIdForCompletedTrial(const TrialSpec(TrialKind.modifierPoint, modifier: 'upscale')), 'mod:upscale');
+      expect(inversionIdForCompletedTrial(const TrialSpec(TrialKind.modifierPoint, modifier: 'copycat')), 'mod:copycat');
+      expect(inversionIdForCompletedTrial(const TrialSpec(TrialKind.modifierPoint, modifier: '±4')), 'mod:±4');
+      expect(inversionIdForCompletedTrial(const TrialSpec(TrialKind.oneStock)), 'mod:shield');
+      expect(TrialSpec.unlockModifiers, hasLength(15));
+      expect(TrialSpec.unlockModifiers.sublist(10), ['copycat', 'downscale', 'upscale', '±4', 'shield']);
+      expect(const TrialSpec(TrialKind.rushed, card: '8').label, 'Rushed 8');
+      expect(const TrialSpec(TrialKind.winged, card: 'a').label, 'Winged 1(4)');
+      expect(const TrialSpec(TrialKind.rushedOdds).label, 'Rushed Odds');
+      expect(const TrialSpec(TrialKind.wingedEvens).label, 'Winged Evens');
+      expect(trialCompletionId(const TrialSpec(TrialKind.rushed, card: '8')), 'rushed:8');
+      expect(trialCompletionId(const TrialSpec(TrialKind.winged, card: 'q')), 'winged:q');
+      expect(trialCompletionId(const TrialSpec(TrialKind.rushedOdds)), 'rushedOdds');
+      expect(trialCompletionId(const TrialSpec(TrialKind.wingedEvens)), 'wingedEvens');
+      expect(inversionIdForCompletedTrial(const TrialSpec(TrialKind.rushed, card: '8')), isNull);
+      expect(inversionIdForCompletedTrial(const TrialSpec(TrialKind.winged, card: '8')), isNull);
+      expect(applyModifierStack(4, const ['+3', '2x']), 14);
+      expect(applyModifierStack(8, const ['2x']), 16);
+      expect(reachesFieldWithModifiers(4, 7, const ['+3', '2x']), isTrue);
+      expect(reachesFieldWithModifiers(8, 6, const []), isFalse);
+      expect(trialsCompatible(
+        const TrialSpec(TrialKind.rushed, card: '5'),
+        const TrialSpec(TrialKind.fourSeconds),
+      ), isTrue);
+      expect(trialsCompatible(
+        const TrialSpec(TrialKind.rushed, card: '5'),
+        const TrialSpec(TrialKind.winged, card: '8'),
+      ), isFalse);
+      expect(trialsCompatible(
+        const TrialSpec(TrialKind.rushedOdds),
+        const TrialSpec(TrialKind.fourSeconds),
+      ), isTrue);
+      expect(trialsCompatible(
+        const TrialSpec(TrialKind.rushedOdds),
+        const TrialSpec(TrialKind.odds),
+      ), isTrue);
+      expect(trialsCompatible(
+        const TrialSpec(TrialKind.wingedEvens),
+        const TrialSpec(TrialKind.winged, card: '8'),
+      ), isFalse);
+      expect(rushedRank(const TrialSpec(TrialKind.rushedOdds)), isNull);
+      expect(wingedRank(const TrialSpec(TrialKind.wingedEvens)), isNull);
+      expect(isRushedOddsTrial(const TrialSpec(TrialKind.rushedOdds)), isTrue);
+      expect(isWingedEvensTrial(const TrialSpec(TrialKind.wingedEvens)), isTrue);
+      expect(cardMatchesOddParity('7'), isTrue);
+      expect(cardMatchesOddParity('8'), isFalse);
+      expect(cardMatchesOddParity('a'), isTrue);
+      expect(cardMatchesOddParity('14'), isFalse);
+      expect(cardMatchesEvenParity('8'), isTrue);
+      expect(cardMatchesEvenParity('7'), isFalse);
+      expect(cardMatchesEvenParity('a'), isTrue);
+      expect(cardMatchesEvenParity('1'), isFalse);
+      expect(lockedAceValue(TrialKind.rushedOdds), isNull);
+      expect(lockedAceValue(TrialKind.wingedEvens), isNull);
       expect(downscaleHandCard('a'), '7');
       expect(downscaleHandCard('k'), '6.5');
       expect(downscaleHandCard('10'), '5');
@@ -486,6 +694,23 @@ void main() {
       expect(playGrantsTrialPrize(doubles, modifier: null, ops: const [], relation: FieldPlayRelation.halved), isTrue);
     });
 
+    test('XS mods deals the fixed dual +/- set', () {
+      expect(const TrialSpec(TrialKind.xsMods).label, 'XS mods');
+      expect(TrialSpec.xsModifiers, ['±0.5', '±1', '±2']);
+      expect(trialCompletionId(const TrialSpec(TrialKind.xsMods)), 'xsMods');
+      expect(plusMinusAmount('±0.5'), 0.5);
+      expect(plusMinusAmount('±1'), 1);
+      expect(plusMinusAmount('±2'), 2);
+      expect(plusMinusAmount('±4'), 4);
+      expect(pmReachesField(3.5, 8, 0.5), isTrue); // 4 halves 8
+      expect(pmReachesField(3, 8, 1), isTrue); // 4 halves 8
+      expect(pmReachesField(14, 8, 2), isTrue); // 16 doubles 8
+      expect(pmReachesField(5, 8, 2), isFalse);
+      expect(isValueModifier('±0.5'), isTrue);
+      expect(isValueModifier('±1'), isTrue);
+      expect(isValueModifier('±2'), isTrue);
+    });
+
     test('XL mods deals three large +/- mods from its own pool', () {
       expect(const TrialSpec(TrialKind.xlMods).label, 'XL mods');
       expect(TrialSpec.xlModifiers, hasLength(14));
@@ -499,6 +724,52 @@ void main() {
       expect(applyModifierValue(14, '-6'), 8);
       expect(applyModifierValue(5, '2x'), 10);
       expect(applyModifierValue(5, '-0.5'), 4.5);
+    });
+
+    test('3X Arcade rolls up to two gimmicks and may rewrite Binary faces', () {
+      expect(ArcadeGimmick.values, hasLength(6));
+      final always = rollArcadeDealtCard('7', Random(1), chance: 1.0, max: 2);
+      expect(always.gimmicks, hasLength(2));
+      expect(always.gimmicks.length, lessThanOrEqualTo(kArcadeGimmickMax));
+      if (always.gimmicks.contains(ArcadeGimmick.binary)) {
+        expect(isBinaryCard(always.card), isTrue);
+      } else {
+        expect(always.card, '7');
+      }
+      final never = rollArcadeDealtCard('9', Random(2), chance: 0.0);
+      expect(never.gimmicks, isEmpty);
+      expect(never.card, '9');
+      var binaryHits = 0;
+      for (var seed = 0; seed < 200; seed++) {
+        final dealt = rollArcadeDealtCard('5', Random(seed), chance: 1.0, max: 1);
+        expect(dealt.gimmicks, hasLength(1));
+        if (dealt.gimmicks.contains(ArcadeGimmick.binary)) {
+          binaryHits++;
+          expect(isBinaryCard(dealt.card), isTrue);
+        }
+      }
+      expect(binaryHits, greaterThan(0));
+    });
+
+    test('single-card gimmicks can tack two extra copies onto a deck', () {
+      expect(isSingleCardGimmick(TrialKind.charmed), isTrue);
+      expect(isSingleCardGimmick(TrialKind.hexed), isTrue);
+      expect(isSingleCardGimmick(TrialKind.chaotic), isTrue);
+      expect(isSingleCardGimmick(TrialKind.rushed), isTrue);
+      expect(isSingleCardGimmick(TrialKind.winged), isTrue);
+      expect(isSingleCardGimmick(TrialKind.rushedOdds), isFalse);
+      expect(isSingleCardGimmick(TrialKind.wingedEvens), isFalse);
+      expect(singleCardGimmickRank(const TrialSpec(TrialKind.winged, card: '9')), '9');
+      expect(singleCardGimmickRank(const TrialSpec(TrialKind.wingedEvens)), isNull);
+      for (final seed in [1, 7, 19]) {
+        final boosted = withExtraRankCopies(
+          ['2', '2', '2', '2', '2', '3', '3'],
+          '2',
+          random: Random(seed),
+        );
+        expect(boosted.where((c) => c == '2'), hasLength(7));
+        expect(boosted, hasLength(9));
+      }
     });
 
     test('XL cards deck mixes grey highs into a near-normal sized deck', () {
@@ -672,6 +943,13 @@ void main() {
     }
 
     Future<void> tearDownApp(WidgetTester tester) async {
+      HexedCard.rank = null;
+      CharmedCard.rank = null;
+      ChaoticCard.rank = null;
+      RushedCard.rank = null;
+      WingedCard.rank = null;
+      RushedCard.allOdds = false;
+      WingedCard.allEvens = false;
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 2));
     }
@@ -689,6 +967,342 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
       }
     }
+
+    testWidgets('every 5th regular streak trial rolls a compatible 2X pair', (tester) async {
+      await pumpHome(tester);
+      final st = game(tester);
+
+      st.trialsStreak = 4; // next round is trial #5
+      st.beginTrialForTest(keepStreak: true);
+      await settleDeal(tester);
+      expect(st.trialsStreak, 4);
+      expect(st.activeTrialsForTest, hasLength(2));
+      expect(
+        trialsCompatible(st.activeTrialsForTest[0], st.activeTrialsForTest[1]),
+        isTrue,
+      );
+      expect(st.activeTrialsForTest[0].kind, isNot(st.activeTrialsForTest[1].kind));
+      expect(find.textContaining(st.activeTrialsForTest[0].label), findsWidgets);
+      expect(find.textContaining(st.activeTrialsForTest[1].label), findsWidgets);
+
+      st.trialsStreak = 5; // next round is trial #6 — single
+      st.beginTrialForTest(keepStreak: true);
+      await settleDeal(tester);
+      expect(st.activeTrialsForTest, hasLength(1));
+
+      st.trialsStreak = 9; // next round is trial #10
+      st.beginTrialForTest(keepStreak: true);
+      await settleDeal(tester);
+      expect(st.activeTrialsForTest, hasLength(2));
+      expect(
+        trialsCompatible(st.activeTrialsForTest[0], st.activeTrialsForTest[1]),
+        isTrue,
+      );
+
+      st.beginTrialForTest(keepStreak: false); // fresh run → trial #1
+      await settleDeal(tester);
+      expect(st.trialsStreak, 0);
+      expect(st.activeTrialsForTest, hasLength(1));
+      await tearDownApp(tester);
+    });
+
+    testWidgets(
+        '2X Trials every 5th round rolls three mutually compatible trials',
+        (tester) async {
+      await pumpHome(tester);
+      final st = game(tester);
+      st.setDoubledTrialsModeForTest(true);
+
+      st.beginTrialForTest(keepStreak: false); // round #1 → pair
+      await settleDeal(tester);
+      expect(st.activeTrialsForTest, hasLength(2));
+      expect(
+        trialsCompatible(st.activeTrialsForTest[0], st.activeTrialsForTest[1]),
+        isTrue,
+      );
+
+      st.trialsStreak = 4; // next round is trial #5 → triple
+      st.beginTrialForTest(keepStreak: true);
+      await settleDeal(tester);
+      expect(st.activeTrialsForTest, hasLength(3));
+      expect(trialsMutuallyCompatible(st.activeTrialsForTest), isTrue);
+      expect(
+        st.activeTrialsForTest.map((s) => s.kind).toSet(),
+        hasLength(3),
+      );
+      for (final spec in st.activeTrialsForTest) {
+        expect(find.textContaining(spec.label), findsWidgets);
+      }
+
+      st.trialsStreak = 5; // round #6 → back to pair
+      st.beginTrialForTest(keepStreak: true);
+      await settleDeal(tester);
+      expect(st.activeTrialsForTest, hasLength(2));
+
+      st.trialsStreak = 9; // round #10 → triple again
+      st.beginTrialForTest(keepStreak: true);
+      await settleDeal(tester);
+      expect(st.activeTrialsForTest, hasLength(3));
+      expect(trialsMutuallyCompatible(st.activeTrialsForTest), isTrue);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('swiping right on Trials enables 3X Trials mode', (tester) async {
+      await pumpHome(tester);
+      final trials = find.byKey(const ValueKey('tactile-home-trials'));
+      expect(find.text('Trials'), findsOneWidget);
+      expect(find.text('3X Trials'), findsNothing);
+      await tester.fling(trials, const Offset(120, 0), 800);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('3X Trials'), findsOneWidget);
+      await tester.fling(trials, const Offset(-120, 0), 800);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('Trials'), findsOneWidget);
+      expect(find.text('3X Trials'), findsNothing);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('swiping right on Arcade enables 3X Arcade mode', (tester) async {
+      await pumpHome(tester);
+      final arcade = find.byKey(const ValueKey('tactile-home-arcade'));
+      expect(find.text('Arcade'), findsOneWidget);
+      expect(find.text('3X Arcade'), findsNothing);
+      final before = tester.widget<TactileSlabButton>(arcade);
+      expect(before.color, TactilePalette.sky);
+      expect(before.splitColor, isNull);
+      await tester.fling(arcade, const Offset(120, 0), 800);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('3X Arcade'), findsOneWidget);
+      final on = tester.widget<TactileSlabButton>(arcade);
+      expect(on.color, TactilePalette.arcade3xOrange);
+      expect(on.splitColor, TactilePalette.sky);
+      expect(game(tester).tripledArcadeModeForTest, isTrue);
+      await tester.fling(arcade, const Offset(-120, 0), 800);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('Arcade'), findsOneWidget);
+      expect(find.text('3X Arcade'), findsNothing);
+      expect(game(tester).tripledArcadeModeForTest, isFalse);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Arcade Hexed miss that zeroes the clock ends the run', (tester) async {
+      await pumpHome(tester);
+      final st = game(tester);
+      st.setTripledArcadeModeForTest(true);
+      await tester.tap(find.byKey(const ValueKey('tactile-home-arcade')));
+      await settleDeal(tester);
+      st.turnTimer?.cancel();
+      st.timerSeconds = 1;
+      st.field
+        ..clear()
+        ..add('8');
+      st.fieldPlayedByPlayer
+        ..clear()
+        ..add(true);
+      st.playerHand
+        ..clear()
+        ..addAll(['3', '5']);
+      st.playerArcadeGimmicks
+        ..clear()
+        ..addAll([
+          {ArcadeGimmick.hexed},
+          <ArcadeGimmick>{},
+        ]);
+      st.isPlayerTurn = true;
+      st.setState(() {});
+      st.selectedIndices
+        ..clear()
+        ..add(0);
+      await st.playSelectedCards();
+      expect(st.gameOver, isTrue);
+      expect(st.timerSeconds, 0);
+      expect(st.message, "Time's Up!");
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Arcade ends after 3 non-scoring plays stuck at 1 second', (tester) async {
+      await pumpHome(tester);
+      await tester.tap(find.byKey(const ValueKey('tactile-home-arcade')));
+      await settleDeal(tester);
+      final st = game(tester);
+      st.turnTimer?.cancel();
+      st.timerSeconds = 1;
+      st.field
+        ..clear()
+        ..add('8');
+      st.fieldPlayedByPlayer
+        ..clear()
+        ..add(true);
+      st.playerHand
+        ..clear()
+        ..addAll(['3', '5']);
+      st.playerArcadeGimmicks
+        ..clear()
+        ..addAll([<ArcadeGimmick>{}, <ArcadeGimmick>{}]);
+      st.isPlayerTurn = true;
+      st.setState(() {});
+
+      for (var i = 0; i < 2; i++) {
+        st.timerSeconds = 1;
+        st.playerHand
+          ..clear()
+          ..addAll(['3', '5']);
+        st.selectedIndices
+          ..clear()
+          ..add(0);
+        await st.playSelectedCards();
+        expect(st.gameOver, isFalse);
+        expect(st.arcadeOneSecondMissStreakForTest, i + 1);
+        st.turnTimer?.cancel();
+        // Drop the queued AI turn so the next miss stays on the player.
+        st.invalidateOpponentTurnsForTest();
+        st.isPlayerTurn = true;
+        st.setState(() {});
+      }
+      st.timerSeconds = 1;
+      st.playerHand
+        ..clear()
+        ..addAll(['3', '5']);
+      st.selectedIndices
+        ..clear()
+        ..add(0);
+      await st.playSelectedCards();
+      expect(st.gameOver, isTrue);
+      expect(st.message, "Time's Up!");
+      await tearDownApp(tester);
+    });
+
+    testWidgets('3X Arcade deals tagged hands and rushes the clock', (tester) async {
+      await pumpHome(tester);
+      final st = game(tester);
+      st.setTripledArcadeModeForTest(true);
+      await tester.tap(find.byKey(const ValueKey('tactile-home-arcade')));
+      await settleDeal(tester);
+      expect(st.gameMode, 'arcade');
+      expect(st.playerHand, hasLength(2));
+      expect(st.playerArcadeGimmicksForTest, hasLength(2));
+      // Force a rushed card so the shared clock ticks twice as fast.
+      st.playerArcadeGimmicksForTest[0] = {ArcadeGimmick.rushed};
+      st.turnTimer?.cancel();
+      st.timerSeconds = 10;
+      st.startTimer();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(st.timerSeconds, 9);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(st.timerSeconds, 8);
+      st.turnTimer?.cancel();
+      await tearDownApp(tester);
+    });
+
+    testWidgets(
+        'Arcade Winged mulligan leaves the turn swipe-down mulligan available',
+        (tester) async {
+      await pumpHome(tester);
+      final st = game(tester);
+      st.setTripledArcadeModeForTest(true);
+      await tester.tap(find.byKey(const ValueKey('tactile-home-arcade')));
+      await settleDeal(tester);
+      st.turnTimer?.cancel();
+      st.playerHand
+        ..clear()
+        ..addAll(['8', '4']);
+      st.playerArcadeGimmicks
+        ..clear()
+        ..addAll([
+          {ArcadeGimmick.winged},
+          <ArcadeGimmick>{},
+        ]);
+      st.playerDrawPile
+        ..clear()
+        ..addAll(['2', '3', '5', '6']);
+      st.isPlayerTurn = true;
+      st.hasShuffledThisTurn = false;
+      st.setState(() {});
+
+      await st.handleWingedMulliganForTest(0);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(st.playerHand[0], isNot('8'));
+      expect(st.playerDrawPile, contains('8'));
+      expect(st.hasShuffledThisTurn, isFalse);
+      expect(st.playerHand[1], '4');
+
+      // Force a plain replacement so the once-per-turn Arcade shuffle is next.
+      st.playerHand[0] = '6';
+      st.playerArcadeGimmicks[0] = <ArcadeGimmick>{};
+      final beforeShuffle = List<String>.from(st.playerHand);
+      await st.handleArcadeCardShuffleForTest(1);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(st.hasShuffledThisTurn, isTrue);
+      expect(st.playerHand[1], isNot(beforeShuffle[1]));
+      expect(st.message, isNot("Already shuffled this turn!"));
+      await tearDownApp(tester);
+    });
+
+    testWidgets(
+        'Arcade turn mulligan still allows Winged swipe-down afterward',
+        (tester) async {
+      await pumpHome(tester);
+      final st = game(tester);
+      st.setTripledArcadeModeForTest(true);
+      await tester.tap(find.byKey(const ValueKey('tactile-home-arcade')));
+      await settleDeal(tester);
+      st.turnTimer?.cancel();
+      st.playerHand
+        ..clear()
+        ..addAll(['5', '3']);
+      st.playerArcadeGimmicks
+        ..clear()
+        ..addAll([<ArcadeGimmick>{}, <ArcadeGimmick>{}]);
+      st.isPlayerTurn = true;
+      st.hasShuffledThisTurn = false;
+      st.setState(() {});
+
+      await st.handleArcadeCardShuffleForTest(0);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(st.hasShuffledThisTurn, isTrue);
+
+      // The shuffle can deal a Winged card; that Winged mulligan is still free.
+      st.playerHand[0] = '8';
+      st.playerArcadeGimmicks[0] = {ArcadeGimmick.winged};
+      st.playerDrawPile
+        ..clear()
+        ..addAll(['2', '3', '4', '5']);
+      await st.handleWingedMulliganForTest(0);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(st.playerHand[0], isNot('8'));
+      expect(st.playerDrawPile, contains('8'));
+      expect(st.hasShuffledThisTurn, isTrue,
+          reason: 'Winged mulligan must not clear the turn shuffle latch');
+      await tearDownApp(tester);
+    });
+
+    testWidgets('2X trial clear credits both gallery win counts', (tester) async {
+      await pumpHome(tester);
+      final st = game(tester);
+      st.loadTrial(
+        const TrialSpec(TrialKind.fourSeconds),
+        extra: const TrialSpec(TrialKind.highs),
+        streak: 0,
+      );
+      await settleDeal(tester);
+      await tapSlab(tester, find.byKey(const ValueKey('tactile-trial-go')));
+      expect(find.textContaining('4 seconds'), findsWidgets);
+      expect(find.textContaining('Highs only'), findsWidgets);
+      st.turnTimer?.cancel();
+      st.playerPrizeCards.clear();
+      st.checkForWin();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(st.trialWinCounts['fourSeconds'], 1);
+      expect(st.trialWinCounts['highs'], 1);
+      expect(st.completedTrials, containsAll(['fourSeconds', 'highs']));
+      expect(st.trialWins, 1);
+      await tearDownApp(tester);
+    });
 
     testWidgets('the Trials button opens a Sharp challenge and parks the condition up top', (tester) async {
       await pumpHome(tester);
@@ -782,6 +1396,36 @@ void main() {
       await tearDownApp(tester);
     });
 
+    testWidgets('card gimmick trials deal two extra copies of the affected rank', (tester) async {
+      await pumpHome(tester);
+      final st = game(tester);
+      for (final kind in [
+        TrialKind.charmed,
+        TrialKind.hexed,
+        TrialKind.chaotic,
+        TrialKind.rushed,
+        TrialKind.winged,
+      ]) {
+        st.loadTrial(TrialSpec(kind, card: '7'));
+        await settleDeal(tester);
+        expect(st.fullDeck.where((c) => c == '7'), hasLength(7));
+        expect(st.fullDeck, hasLength(70));
+        expect(st.playerDeck, hasLength(34));
+        expect(st.opponentDeck, hasLength(34));
+      }
+      st.loadTrial(const TrialSpec(TrialKind.winged, card: 'jkr'));
+      await settleDeal(tester);
+      expect(st.fullDeck.where((c) => c == 'jkr'), hasLength(5));
+
+      st.loadTrial(const TrialSpec(TrialKind.charmed, card: '8'),
+          extra: const TrialSpec(TrialKind.evens));
+      await settleDeal(tester);
+      // Evens deals ~5 eights (one non-ace may be dropped); gimmick adds two more.
+      expect(st.playerDeck.length, 36);
+      expect(st.playerDeck.where((c) => c == '8').length, greaterThanOrEqualTo(6));
+      await tearDownApp(tester);
+    });
+
     testWidgets('a loaded trial deals its rule and keeps the Sharp streak alone', (tester) async {
       await pumpHome(tester);
       final st = game(tester);
@@ -798,6 +1442,12 @@ void main() {
       await settleDeal(tester);
       expect(st.opponentPrizeCards.length, 2);
       expect(st.playerPrizeCards.length, 3);
+
+      st.loadTrial(const TrialSpec(TrialKind.oneStock));
+      await settleDeal(tester);
+      expect(st.playerPrizeCards.length, 3);
+      expect(st.opponentPrizeCards.length, 1);
+      expect(st.playerAvailableModifiers, ['shield', 'shield', 'shield']);
 
       st.loadTrial(const TrialSpec(TrialKind.fourStocks));
       await settleDeal(tester);
@@ -1013,7 +1663,7 @@ void main() {
       await tester.ensureVisible(find.byKey(const ValueKey('unlock-cardback-emerald')));
       await tester.tap(find.byKey(const ValueKey('unlock-cardback-emerald')));
       await tester.pump();
-      expect(find.text('Reach a 2 Trial winstreak to unlock.'), findsOneWidget);
+      expect(find.text('Reach a 3 Trial winstreak to unlock.'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('unlock-tab-cards')));
       await tester.pump();
       expect(find.descendant(of: page, matching: find.byType(TactileLockedFace)), findsNWidgets(14));
@@ -1121,7 +1771,7 @@ void main() {
     testWidgets('a Trials winstreak unlocks that cardback and keeps it after the streak resets', (tester) async {
       await pumpHome(tester);
       final st = game(tester);
-      st.loadTrial(const TrialSpec(TrialKind.noModifiers), streak: 1);
+      st.loadTrial(const TrialSpec(TrialKind.noModifiers), streak: 2);
       await settleDeal(tester);
       await tapSlab(tester, find.byKey(const ValueKey('tactile-trial-go')));
       st.turnTimer?.cancel();
@@ -1129,7 +1779,7 @@ void main() {
       st.playerPrizeCards.clear();
       st.checkForWin();
       await tester.pump(const Duration(milliseconds: 200));
-      expect(st.trialsStreak, 2);
+      expect(st.trialsStreak, 3);
       expect(st.unlockedEmerald, isTrue);
       expect(st.unlockedSapphire, isFalse);
       expect(find.text('Unlocked Emerald cardback!'), findsOneWidget);
@@ -1145,8 +1795,8 @@ void main() {
       expect(st.unlockedEmerald, isTrue);
       expect((await SharedPreferences.getInstance()).getBool('unlockedEmerald'), isTrue);
 
-      st.trialsStreak = 7;
-      st.loadTrial(const TrialSpec(TrialKind.noModifiers), streak: 7);
+      st.trialsStreak = 9;
+      st.loadTrial(const TrialSpec(TrialKind.noModifiers), streak: 9);
       await settleDeal(tester);
       await tapSlab(tester, find.byKey(const ValueKey('tactile-trial-go')));
       st.turnTimer?.cancel();
@@ -1289,6 +1939,9 @@ void main() {
       st.turnTimer?.cancel();
       st.aiDifficulty = 3;
       st.isPlayerTurn = false;
+      // No value mods — otherwise a random +N on 3 can outscore the hybrid 10.
+      st.opponentAvailableModifiers.clear();
+      st.opponentModifiers.updateAll((key, value) => true);
       st.opponentActualHand
         ..clear()
         ..addAll(['bin:2:10', '3']);
@@ -1386,6 +2039,25 @@ void main() {
       expect((painters.first as dynamic).fill, TactilePalette.xlGrey);
       await tearDownApp(tester);
     });
+
+    testWidgets('XS mods: player is dealt ±0.5, ±1, ±2', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.xsMods));
+      expect(st.playerAvailableModifiers, ['±0.5', '±1', '±2']);
+      expect(find.textContaining('XS mods'), findsWidgets);
+      st.turnTimer?.cancel();
+      st.isPlayerTurn = true;
+      setBoard(st, hand: ['3', '5'], field: ['8']);
+      st.selectedIndices
+        ..clear()
+        ..add(0);
+      st.activePlayerModifier = '±1';
+      final prizesBefore = st.playerPrizeCards.length as int;
+      await st.playSelectedCards();
+      expect(st.playerPrizeCards.length, prizesBefore - 1,
+          reason: '3 ±1 → 4 halves 8');
+      await tearDownApp(tester);
+    });
+
     testWidgets('XL mods: both sides get three mods from the XL pool', (tester) async {
       final st = await startTrial(tester, const TrialSpec(TrialKind.xlMods));
       expect(st.playerAvailableModifiers, hasLength(3));
@@ -1494,6 +2166,33 @@ void main() {
       await tearDownApp(tester);
     });
 
+    testWidgets('1 stock: Shield blocks the opponent point on their next turn', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.oneStock));
+      expect(st.playerPrizeCards.length, 3);
+      expect(st.opponentPrizeCards.length, 1);
+      expect(st.playerAvailableModifiers, ['shield', 'shield', 'shield']);
+
+      setBoard(st, hand: ['6', '5'], field: ['8']);
+      st.selectedIndices
+        ..clear()
+        ..add(0);
+      st.activePlayerModifier = 'shield';
+      await st.playSelectedCards();
+      expect(st.shieldBlocksOpponentPointForTest, isTrue);
+      expect(st.playerAvailableModifiers.where((m) => m == 'shield').length, 3);
+
+      final oppBefore = st.opponentPrizeCards.length as int;
+      expect(st.tryAwardOpponentPrizeForTest(), isFalse);
+      expect(st.opponentPrizeCards.length, oppBefore);
+      expect(st.shieldBlocksOpponentPointForTest, isFalse);
+      expect(st.activityLog.last, 'Shield!');
+
+      // Without a fresh Shield, the next opponent score lands.
+      expect(st.tryAwardOpponentPrizeForTest(), isTrue);
+      expect(st.opponentPrizeCards.length, oppBefore - 1);
+      await tearDownApp(tester);
+    });
+
     testWidgets('Score with card: any scoring play with the card completes the trial', (tester) async {
       final st = await startTrial(tester, const TrialSpec(TrialKind.finalCard, card: '4'));
       setBoard(st, hand: ['4', '5'], field: ['8']);
@@ -1535,6 +2234,160 @@ void main() {
       await tearDownApp(tester);
     });
 
+    testWidgets('Rushed: holding the rushed card forces a 2s player timer', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.rushed, card: '7'));
+      setBoard(st, hand: ['7', '3'], field: []);
+      st.isPlayerTurn = true;
+      st.startTimer();
+      expect(st.timerSeconds, 2);
+      expect(RushedCard.rank, '7');
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Rushed Odds: any odd card forces a 2s player timer', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.rushedOdds));
+      expect(RushedCard.allOdds, isTrue);
+      expect(RushedCard.rank, isNull);
+      expect(RushedCard.matches('9'), isTrue);
+      expect(RushedCard.matches('8'), isFalse);
+      setBoard(st, hand: ['9', '5'], field: []);
+      st.isPlayerTurn = true;
+      st.startTimer();
+      expect(st.timerSeconds, 2);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Winged Evens: even cards are winged and can be mulliganed', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.wingedEvens));
+      expect(WingedCard.allEvens, isTrue);
+      expect(WingedCard.rank, isNull);
+      expect(WingedCard.matches('8'), isTrue);
+      expect(WingedCard.matches('7'), isFalse);
+      setBoard(st, hand: ['8', '7'], field: []);
+      expect(st.cardIsWingedForTest('8'), isTrue);
+      expect(st.cardIsWingedForTest('7'), isFalse);
+      st.playerDrawPile
+        ..clear()
+        ..addAll(['2', '3', '4', '5']);
+      final before = List<String>.from(st.playerHand);
+      await st.handleWingedMulliganForTest(0);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(st.playerHand.length, before.length);
+      expect(st.playerHand[0], isNot('8'));
+      expect(st.playerDrawPile, contains('8'));
+      expect(st.playerDrawPile.length, 4);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Winged: mulligan can be used repeatedly in one turn', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.wingedEvens));
+      setBoard(st, hand: ['8', '6'], field: []);
+      st.playerDrawPile
+        ..clear()
+        ..addAll(['2', '4', '10', 'q']);
+      final seen = <String>{};
+      for (var i = 0; i < 4; i++) {
+        expect(st.cardIsWingedForTest(st.playerHand[0]), isTrue,
+            reason: 'slot 0 stays even/winged across mulligans');
+        final before = st.playerHand[0];
+        await st.handleWingedMulliganForTest(0);
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(st.playerHand[0], isNot(before));
+        seen.add(st.playerHand[0]);
+        expect(st.playerHand[1], '6');
+        expect(st.playerDrawPile.length, 4);
+      }
+      expect(seen, isNotEmpty);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Winged: swipe-down mulligans the winged card into a deck card', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.winged, card: '8'));
+      expect(WingedCard.rank, '8');
+      setBoard(st, hand: ['8', '4'], field: ['6']);
+      expect(st.cardIsWingedForTest('8'), isTrue);
+      expect(st.cardIsWingedForTest('4'), isFalse);
+      st.playerDrawPile
+        ..clear()
+        ..addAll(['9', '10', 'j']);
+      await st.handleWingedMulliganForTest(0);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(st.playerHand[0], isNot('8'));
+      expect(st.playerHand[1], '4');
+      expect(st.playerDrawPile, contains('8'));
+      expect(st.playerDrawPile.length, 3);
+      // Non-winged cards cannot mulligan this way.
+      final handBefore = List<String>.from(st.playerHand);
+      await st.handleWingedMulliganForTest(1);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(st.playerHand, handBefore);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Winged: AI mulligans when stuck without a scoring play', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.winged, card: '8'));
+      st.turnTimer?.cancel();
+      st.aiDifficulty = 3;
+      st.isPlayerTurn = false;
+      st.field
+        ..clear()
+        ..add('10');
+      st.fieldPlayedByPlayer
+        ..clear()
+        ..add(false);
+      st.fieldAceValueHistory
+        ..clear()
+        ..add(null);
+      st.opponentActualHand
+        ..clear()
+        ..addAll(['8', '7']);
+      st.opponentHand
+        ..clear()
+        ..addAll(['cardback', 'cardback']);
+      st.opponentActualDrawPile
+        ..clear()
+        ..addAll(['5', '5', '5']);
+      expect(st.aiCollectValidPlaysForTest(), isEmpty,
+          reason: '8 and 7 cannot double/half 10');
+      final plays = st.aiPreparePlaysWithWingedForTest();
+      expect(st.opponentActualDrawPile, contains('8'),
+          reason: 'stuck AI mulligans the winged 8 away');
+      expect(st.opponentActualHand, isNot(contains('8')));
+      expect(plays, isNotEmpty, reason: 'drawing 5 should unlock a half of 10');
+      expect(st.activityLog, contains('Opp winged mulligan!'));
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Winged: AI keeps a winged card that already scores', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.winged, card: '5'));
+      st.turnTimer?.cancel();
+      st.aiDifficulty = 3;
+      st.isPlayerTurn = false;
+      st.field
+        ..clear()
+        ..add('10');
+      st.fieldPlayedByPlayer
+        ..clear()
+        ..add(false);
+      st.opponentActualHand
+        ..clear()
+        ..addAll(['5', '8']);
+      st.opponentHand
+        ..clear()
+        ..addAll(['cardback', 'cardback']);
+      st.opponentActualDrawPile
+        ..clear()
+        ..addAll(['2', '3', '4']);
+      final before = List<String>.from(st.opponentActualHand);
+      final plays = st.aiPreparePlaysWithWingedForTest();
+      expect(plays, isNotEmpty);
+      // Best play uses the winged 5; unused 8 may be mulliganed on Hard.
+      expect(st.opponentActualHand[0], '5',
+          reason: 'scoring winged stays in its slot');
+      expect(before[0], '5');
+      await tearDownApp(tester);
+    });
+
     testWidgets('Lucky Mode: the chip names the pair and a prize card goes on a hexed play', (tester) async {
       final st = await startTrial(tester, const TrialSpec(TrialKind.threeCardHand));
       st.gameMode = 'human';
@@ -1563,6 +2416,31 @@ void main() {
       final mine = st.playerPrizeCards.length;
       st.applyCharmBonusForTest(['3'], true);
       expect(st.playerPrizeCards.length, mine - 1);
+      st.gameMode = 'trials';
+      await tearDownApp(tester);
+    });
+
+    testWidgets('Lucky Mode: Winged card can be swipe-down mulliganed', (tester) async {
+      final st = await startTrial(tester, const TrialSpec(TrialKind.threeCardHand));
+      st.gameMode = 'human';
+      st.roomLucky = true;
+      st.luckyEffects = const [
+        LuckyEffect(LuckyEffectKind.winged, '8'),
+        LuckyEffect(LuckyEffectKind.charmed, '3'),
+      ];
+      st.setState(() {});
+      await tester.pump();
+      expect(WingedCard.rank, '8');
+      setBoard(st, hand: ['8', '4'], field: []);
+      expect(st.cardIsWingedForTest('8'), isTrue);
+      expect(st.cardIsWingedForTest('4'), isFalse);
+      st.playerDrawPile
+        ..clear()
+        ..addAll(['9', '10', 'j']);
+      await st.handleWingedMulliganForTest(0);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(st.playerHand[0], isNot('8'));
+      expect(st.playerDrawPile, contains('8'));
       st.gameMode = 'trials';
       await tearDownApp(tester);
     });
@@ -1719,11 +2597,12 @@ void main() {
       await tearDownApp(tester);
     });
 
-    testWidgets('rounds 2, 4, 6 and 8 face the cardback that round unlocks', (tester) async {
+    testWidgets('rounds 3, 5, 7 and 10 face the cardback that round unlocks', (tester) async {
       await pumpHome(tester);
       final st = game(tester);
-      const expected = {1: 'emerald', 3: 'sapphire', 5: 'ruby', 7: 'ametrine'};
-      for (final streak in [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
+      // streak N is upcoming round N+1; gates are 3 / 5 / 7 / 10.
+      const expected = {2: 'emerald', 4: 'sapphire', 6: 'ruby', 9: 'ametrine'};
+      for (final streak in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
         st.loadTrial(const TrialSpec(TrialKind.noModifiers), streak: streak);
         await settleDeal(tester);
         final asset = st.aiOpponentCardbackAsset as String;
@@ -1753,9 +2632,24 @@ void main() {
       InversionEquip.card = null;
       st.opponentId = 'them';
       st.playerEquippedCards['them'] = 'card:q';
+      // Keep Q off prizes/hands so only the two field faces are matched.
+      st.playerPrizeCards
+        ..clear()
+        ..addAll(['2', '3', '4']);
+      st.opponentPrizeCards
+        ..clear()
+        ..addAll(['2', '3', '4']);
       st.playerHand
         ..clear()
         ..addAll(['2', '3']);
+      st.opponentHand
+        ..clear()
+        ..addAll(['2', '3']);
+      if (st.opponentActualHand.isNotEmpty) {
+        st.opponentActualHand
+          ..clear()
+          ..addAll(['2', '3']);
+      }
       st.field
         ..clear()
         ..addAll(['q', 'q']);
@@ -1774,7 +2668,11 @@ void main() {
         );
         colors.add(tester.widget<Text>(big).style!.color!);
       }
-      expect(colors, [isNot(TactilePalette.cream), TactilePalette.cream]);
+      // Order of field faces in the tree can vary; one must be inverted (cream
+      // numeral) and one must stay the normal queen colour.
+      expect(colors, hasLength(2));
+      expect(colors.where((c) => c == TactilePalette.cream), hasLength(1));
+      expect(colors.where((c) => c != TactilePalette.cream), hasLength(1));
       await tearDownApp(tester);
     });
 
@@ -1787,30 +2685,50 @@ void main() {
       st.checkForWin();
     }
 
-    testWidgets('playmat locks follow Sharp, multiplayer, trials, and Arcade', (tester) async {
+    testWidgets('playmat locks follow gimmick sets, Sharp, multiplayer, trials, and Arcade', (tester) async {
       await pumpHome(tester);
       final st = game(tester);
       final mats = GameVisuals.playmatRecolors;
+      expect(mats, hasLength(12));
+
+      st.completedTrials.addAll(gimmickTrialCompletionIds(TrialKind.charmed));
+      winMatch(st, mode: 'ai');
+      expect(st.unlockedPlaymats, contains(mats[0]));
+      st.completedTrials.addAll(gimmickTrialCompletionIds(TrialKind.hexed));
+      winMatch(st, mode: 'ai');
+      expect(st.unlockedPlaymats, contains(mats[1]));
+      st.completedTrials.addAll(gimmickTrialCompletionIds(TrialKind.binary));
+      winMatch(st, mode: 'ai');
+      expect(st.unlockedPlaymats, contains(mats[2]));
+      st.completedTrials.addAll(gimmickTrialCompletionIds(TrialKind.chaotic));
+      winMatch(st, mode: 'ai');
+      expect(st.unlockedPlaymats, contains(mats[3]));
+      st.completedTrials.addAll(gimmickTrialCompletionIds(TrialKind.winged));
+      winMatch(st, mode: 'ai');
+      expect(st.unlockedPlaymats, contains(mats[4]));
+      st.completedTrials.addAll(gimmickTrialCompletionIds(TrialKind.rushed));
+      winMatch(st, mode: 'ai');
+      expect(st.unlockedPlaymats, contains(mats[5]));
 
       for (var n = 0; n < 3; n++) {
         winMatch(st, mode: 'ai', difficulty: 3);
       }
       expect(st.perfectSharpStreak, 3);
-      expect(st.unlockedPlaymats, contains(mats[0]));
+      expect(st.unlockedPlaymats, contains(mats[6]));
 
       winMatch(st, mode: 'ai', difficulty: 3, opponentPrizes: 2);
       expect(st.perfectSharpStreak, 0);
-      expect(st.unlockedPlaymats, contains(mats[0]));
+      expect(st.unlockedPlaymats, contains(mats[6]));
 
-      st.totalWins = 49;
+      st.totalWins = 99;
       winMatch(st, mode: 'ai', difficulty: 3, opponentPrizes: 2);
-      expect(st.totalWins, 50);
-      expect(st.unlockedPlaymats, contains(mats[1]));
+      expect(st.totalWins, 100);
+      expect(st.unlockedPlaymats, contains(mats[7]));
 
-      st.multiplayerWins = 49;
+      st.multiplayerWins = 99;
       winMatch(st, mode: 'human');
-      expect(st.multiplayerWins, 50);
-      expect(st.unlockedPlaymats, contains(mats[2]));
+      expect(st.multiplayerWins, 100);
+      expect(st.unlockedPlaymats, contains(mats[8]));
 
       st.loadTrial(const TrialSpec(TrialKind.noModifiers));
       await settleDeal(tester);
@@ -1819,17 +2737,17 @@ void main() {
       st.checkForWin();
       await tester.pump();
       expect(st.completedTrials, contains('noModifiers'));
-      expect(st.unlockedPlaymats, isNot(contains(mats[3])));
+      expect(st.unlockedPlaymats, isNot(contains(mats[9])));
       st.completedTrials.addAll(kTrialCompletionIds);
       st.gameOver = false;
       st.playerPrizeCards.clear();
       st.checkForWin();
       await tester.pump();
-      expect(st.unlockedPlaymats, contains(mats[3]));
+      expect(st.unlockedPlaymats, contains(mats[9]));
 
       st.arcadeHighScore = 5000;
       winMatch(st, mode: 'ai');
-      expect(st.unlockedPlaymats, contains(mats[4]));
+      expect(st.unlockedPlaymats, contains(mats[10]));
 
       st.unlockedOnyx = true;
       st.unlockedAmber = true;
@@ -1841,19 +2759,34 @@ void main() {
       st.unlockedAmetrine = true;
       st.unlockedInversions.addAll([
         for (final rank in TrialSpec.uniqueCardRanks) 'card:$rank',
-        for (final modifier in TrialSpec.modifiers) 'mod:$modifier',
+        for (final modifier in TrialSpec.unlockModifiers) 'mod:$modifier',
       ]);
-      for (var i = 0; i < 5; i++) {
+      for (var i = 0; i < mats.length - 1; i++) {
         st.unlockedPlaymats.add(mats[i]);
       }
       winMatch(st, mode: 'ai');
-      expect(st.unlockedPlaymats, contains(mats[5]));
+      expect(st.unlockedPlaymats, contains(mats[11]));
       await tearDownApp(tester);
     });
 
-    testWidgets('Playmats tab shows the six recolors at cardback size', (tester) async {
+    testWidgets('Playmats tab shows the twelve recolors at cardback size', (tester) async {
       await pumpHome(tester);
       final st = game(tester);
+      // Playtest unlock-all grants everything at launch; clear so lock UI is
+      // still testable.
+      st.unlockedPlaymats.clear();
+      st.enabledPlaymats.clear();
+      st.completedTrials.clear();
+      st.unlockedInversions.clear();
+      st.unlockedOpal = false;
+      st.unlockedOnyx = false;
+      st.unlockedAmber = false;
+      st.unlockedAmethyst = false;
+      st.unlockedSapphire = false;
+      st.unlockedEmerald = false;
+      st.unlockedRuby = false;
+      st.unlockedAmetrine = false;
+      st.setState(() {});
       await tapSlab(tester, find.byKey(const ValueKey('tactile-home-unlocks')));
       await tester.tap(find.byKey(const ValueKey('unlock-tab-playmats')));
       await tester.pump();
@@ -1861,23 +2794,27 @@ void main() {
       final grid = tester.widget<GridView>(find.descendant(of: page, matching: find.byType(GridView)));
       final delegate = grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
       expect(delegate.crossAxisCount, 3);
-      expect(delegate.childAspectRatio, kTactileCardAspect);
+      expect(delegate.childAspectRatio, kTactilePlaymatPreviewAspect);
       expect(find.descendant(of: page, matching: find.byType(TactilePlaymatPreview)), findsNothing);
-      expect(find.descendant(of: page, matching: find.byType(TactileLockedFace)), findsNWidgets(6));
+      expect(find.descendant(of: page, matching: find.byType(TactileLockedFace)), findsNWidgets(12));
       await tester.tap(find.byKey(const ValueKey('unlock-playmat-1')));
+      await tester.pump();
+      expect(find.text('Complete every Charmed trial to unlock. (0/14)'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('unlock-playmat-7')));
       await tester.pump();
       expect(find.text('Win 3 consecutive perfect Sharp games to unlock.'), findsOneWidget);
       st.totalWins = 14;
-      await tester.tap(find.byKey(const ValueKey('unlock-playmat-2')));
+      await tester.tap(find.byKey(const ValueKey('unlock-playmat-8')));
       await tester.pump();
-      expect(find.text('Win 50 Sharp games to unlock. (14/50)'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('unlock-playmat-6')));
+      expect(find.text('Win 100 Sharp games to unlock. (14/100)'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('unlock-playmat-12')));
       await tester.pump();
-      expect(find.text('Get every unlock. (0/37)'), findsOneWidget);
+      // 8 cardbacks + 14 cards + 15 mods + 11 other playmats = 48
+      expect(find.text('Get every unlock. (0/48)'), findsOneWidget);
       st.unlockedPlaymats.addAll(GameVisuals.playmatRecolors);
       st.setState(() {});
       await tester.pump();
-      expect(find.byType(TactilePlaymatPreview), findsNWidgets(6));
+      expect(find.byType(TactilePlaymatPreview), findsNWidgets(12));
       await tester.tap(find.byKey(const ValueKey('unlock-playmat-2')));
       await tester.pump();
       await tester.tap(find.byKey(const ValueKey('unlock-playmat-5')));
@@ -1911,12 +2848,20 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('tactile-home-settings')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
-      expect(find.text('Sharp Wins:'), findsOneWidget);
-      expect(find.text('Sharp Streak:'), findsOneWidget);
-      expect(find.text('Trial Wins:'), findsOneWidget);
-      expect(find.text('Trial Streak:'), findsOneWidget);
+      expect(find.text('Sharp Wins'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('tactile-settings-stats')));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('Sharp Wins'), findsOneWidget);
+      expect(find.text('Sharp Streak'), findsOneWidget);
+      expect(find.text('Trial Wins'), findsOneWidget);
+      expect(find.text('Trial Streak'), findsOneWidget);
+      expect(find.text('Versus Wins'), findsOneWidget);
+      expect(find.text('Versus Losses'), findsOneWidget);
+      expect(find.text('17'), findsOneWidget);
       expect(find.text('Total wins:'), findsNothing);
       expect(find.text('Best Streak:'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('tactile-settings-back')));
+      await tester.pump(const Duration(milliseconds: 200));
       await tester.tap(find.text('Save'));
       await tester.pump(const Duration(milliseconds: 600));
 
@@ -1941,6 +2886,7 @@ void main() {
       expect(prefs.getInt('totalWinsSharp'), 17);
       expect(prefs.getInt('winStreakHighScore'), 6);
       expect(prefs.getStringList('completedTrials'), ['evens']);
+      expect(st.trialWinCounts['evens'], 2);
       expect(prefs.getInt('trialWins'), 3);
       expect(prefs.getInt('trialBestStreak'), 4);
       await tearDownApp(tester);
@@ -1963,6 +2909,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(st.trialWins, 1);
+      expect(st.trialWinCounts['noModifiers'], 1);
       expect(st.trialsStreak, 1);
       expect(st.trialBestStreak, 1);
       expect(st.totalWins, 9);

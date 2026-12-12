@@ -64,8 +64,16 @@ class GameVisuals {
     'assets/images/playmat6.webp',
   ];
 
-  /// Recolors of [playmats], in the same order. Shown on the Unlocks page.
+  /// Unlockable playmat recolors. The first six are the easier gimmick-set
+  /// unlocks; the next six are the harder progression unlocks (same art order
+  /// as [playmats]).
   static const List<String> playmatRecolors = [
+    'assets/images/playmat-recolor-a1.webp',
+    'assets/images/playmat-recolor-a2.webp',
+    'assets/images/playmat-recolor-a3.webp',
+    'assets/images/playmat-recolor-a4.webp',
+    'assets/images/playmat-recolor-a5.webp',
+    'assets/images/playmat-recolor-a6.webp',
     'assets/images/playmat-recolor1.webp',
     'assets/images/playmat-recolor2.webp',
     'assets/images/playmat-recolor3.webp',
@@ -199,9 +207,37 @@ class GameVisuals {
   static Color get tutorialText => isTactile ? TactilePalette.ink : Colors.white;
 }
 
-/// Next table. The original six stay in order until a recolor is turned on.
-/// Then the next mat is a random one from the originals plus those recolors,
-/// other than the mat on screen now.
+/// Which of the six compositions [asset] belongs to (base or a recolor of it).
+int playmatCompositionIndex(String asset) {
+  final base = GameVisuals.playmats.indexOf(asset);
+  if (base >= 0) return base;
+  final recolor = GameVisuals.playmatRecolors.indexOf(asset);
+  if (recolor >= 0) {
+    return recolor % GameVisuals.playmats.length;
+  }
+  return -1;
+}
+
+/// Base plus every enabled recolor of composition [compositionIndex].
+List<String> playmatVariantsForComposition(
+  int compositionIndex,
+  Set<String> enabledRecolors,
+) {
+  final n = GameVisuals.playmats.length;
+  if (compositionIndex < 0 || compositionIndex >= n) {
+    return List<String>.of(GameVisuals.playmats);
+  }
+  return [
+    GameVisuals.playmats[compositionIndex],
+    for (var set = 0; set * n < GameVisuals.playmatRecolors.length; set++)
+      if (enabledRecolors.contains(GameVisuals.playmatRecolors[set * n + compositionIndex]))
+        GameVisuals.playmatRecolors[set * n + compositionIndex],
+  ];
+}
+
+/// Next table. Compositions always advance 1→2→…→6→1. When recolors are on,
+/// the next slot randomly picks the base or an enabled recolor of that same
+/// composition — selected mats join the mix without a separate full rotation.
 ({List<String> backgrounds, int index}) advancePlaymat({
   required List<String> backgrounds,
   required int currentIndex,
@@ -211,18 +247,22 @@ class GameVisuals {
   final current = (currentIndex >= 0 && currentIndex < backgrounds.length)
       ? backgrounds[currentIndex]
       : null;
+  final n = GameVisuals.playmats.length;
+  final currentComp = current == null ? -1 : playmatCompositionIndex(current);
+  final nextComp = (currentComp + 1 + n) % n;
+
   if (enabledRecolors.isEmpty) {
     final list = List<String>.of(GameVisuals.playmats);
-    final i = current == null ? -1 : list.indexOf(current);
-    return (backgrounds: list, index: (i + 1) % list.length);
+    return (backgrounds: list, index: nextComp);
   }
+
+  final variants = playmatVariantsForComposition(nextComp, enabledRecolors);
+  final pick = variants[random.nextInt(variants.length)];
   final pool = [
     ...GameVisuals.playmats,
     for (final asset in GameVisuals.playmatRecolors)
       if (enabledRecolors.contains(asset)) asset,
   ];
-  final choices = [for (final asset in pool) if (asset != current) asset];
-  final pick = choices[random.nextInt(choices.length)];
   return (backgrounds: pool, index: pool.indexOf(pick));
 }
 

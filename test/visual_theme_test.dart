@@ -544,10 +544,14 @@ void main() {
       await tester.tap(find.text('How to Play'));
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.text('Take turns playing card(s)'), findsNothing);
-      expect(find.text('Sharp Wins:'), findsNothing);
+      expect(find.text('Sharp Wins'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('tactile-home-settings')));
       await tester.pump(const Duration(milliseconds: 500));
-      expect(find.text('Sharp Wins:'), findsOneWidget);
+      expect(find.text('Settings'), findsOneWidget);
+      expect(find.text('Stats'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('tactile-settings-stats')));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('Sharp Wins'), findsOneWidget);
       await tearDownApp(tester);
     });
 

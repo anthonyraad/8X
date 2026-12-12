@@ -4,8 +4,8 @@ import 'dart:math';
 /// XL cards. Flip back to false before shipping.
 const bool kForceXlTrialsOnly = false;
 
-/// TEMP testing switch: when true, [TrialSpec.roll] only returns Binary and
-/// climb-parity trials. Flip back to false before shipping.
+/// TEMP testing switch: when true, [TrialSpec.roll] only returns Binary
+/// card trials. Flip back to false before shipping. Ignored under `flutter test`.
 const bool kForceBinaryTrialsOnly = false;
 
 /// TEMP testing switch: when true, [TrialSpec.roll] only returns the climb
@@ -20,23 +20,67 @@ const bool kForceExclusiveModTrialsOnly = false;
 /// card trials. Flip back to false before shipping.
 const bool kForceChaoticTrialsOnly = false;
 
+/// TEMP testing switch: when true, [TrialSpec.roll] only returns the current
+/// test pool (1 stock, XS mods). Flip back to false before shipping.
+const bool kForceOneStockTrialsOnly = false;
+
+/// TEMP testing switch: when true, [TrialSpec.roll] only returns Winged
+/// card trials. Flip back to false before shipping. Ignored under `flutter test`.
+const bool kForceWingedTrialsOnly = false;
+
+/// TEMP testing switch: when true, [TrialSpec.roll] only returns Rushed Odds
+/// and Winged Evens. Flip back to false before shipping. Ignored under
+/// `flutter test`.
+const bool kForceRushedOddsWingedEvensOnly = false;
+
+/// TEMP testing switch: when true, every unlockable (cardbacks, inversions,
+/// playmats) is granted at launch for playtesting. Flip back to false before
+/// shipping. Ignored under `flutter test`.
+const bool kUnlockAllForPlaytest = false;
+
+/// TEMP testing switch: when true, tapping Trials enables 2X and starts on
+/// trial #5 (three compatible trials). Flip back to false before shipping.
+/// Ignored under `flutter test`.
+const bool kForce2xTrialTriplePlaytest = false;
+
+/// Tests can force-disable playtest flags without flipping the consts above.
+bool debugDisablePlaytestFlags = false;
+
+/// Playtest force flags stay on in the app, but stay off in unit/widget tests.
+bool get forceWingedTrialsOnly =>
+    kForceWingedTrialsOnly && !debugDisablePlaytestFlags;
+
+bool get forceRushedOddsWingedEvensOnly =>
+    kForceRushedOddsWingedEvensOnly && !debugDisablePlaytestFlags;
+
+bool get forceBinaryTrialsOnly =>
+    kForceBinaryTrialsOnly && !debugDisablePlaytestFlags;
+
+bool get unlockAllForPlaytest =>
+    kUnlockAllForPlaytest && !debugDisablePlaytestFlags;
+
+bool get force2xTrialTriplePlaytest =>
+    kForce2xTrialTriplePlaytest && !debugDisablePlaytestFlags;
+
 /// A single Trials challenge. Every trial is played at Sharp's base clock
 /// except the challenges that replace that clock.
 enum TrialKind {
   noModifiers,
+  fourSeconds,
   threeSeconds,
   twoSeconds,
-  fourSeconds,
-  twoStocks,
   fourStocks,
+  twoStocks,
+  /// Opponent starts with 1 stock; player keeps 3 and gets three Shield mods.
+  oneStock,
   evens,
   odds,
   plusMinusOnly,
   modifierPoint,
   finalCard,
   countdown,
-  countdown20,
   countdown25,
+  countdown20,
   highs,
   lows,
   doublesOnly,
@@ -62,6 +106,8 @@ enum TrialKind {
   finishByMatching,
   /// Both sides get three large +/- mods instead of the usual pool.
   xlMods,
+  /// Player always gets three dual +/- mods: ±0.5, ±1, ±2.
+  xsMods,
   /// Both decks include grey 15-20 cards, with fewer copies of the usual ranks.
   xlCards,
   /// Two ranks merge into hybrid cards that flip with the turn clock.
@@ -76,6 +122,14 @@ enum TrialKind {
   descendingEvens,
   /// One card oscillates 0.5↔14 during the player's turn.
   chaotic,
+  /// Holding this card forces the player's turn timer to 2 seconds.
+  rushed,
+  /// Winged card: swipe down in hand to mulligan it into a random deck card.
+  winged,
+  /// Every odd card in a normal deck is Rushed.
+  rushedOdds,
+  /// Every even card in a normal deck is Winged.
+  wingedEvens,
 }
 
 class TrialSpec {
@@ -108,6 +162,13 @@ class TrialSpec {
     '±4',
   ];
 
+  /// Mods shown in Unlocks: regular score-with, then exclusives, then Shield.
+  static List<String> get unlockModifiers => [
+        ...modifiers,
+        ...exclusiveModifiers,
+        'shield',
+      ];
+
   /// One of each card in a deck. The ace is the single 1(4) face.
   static const List<String> uniqueCardRanks = [
     '2', '3', '4', '5', '6', '7', '8', '9', '10', 'j', 'q', 'k', 'a', 'jkr',
@@ -125,6 +186,13 @@ class TrialSpec {
     '-5', '-6', '-7', '-8', '-9', '-10', '-11',
   ];
 
+  /// Fixed dual +/- mods dealt by the XS mods trial (same rules as ±4).
+  static const List<String> xsModifiers = [
+    '±0.5',
+    '±1',
+    '±2',
+  ];
+
   /// High-value ranks used only by the XL cards trial.
   static const List<String> xlCardRanks = ['15', '16', '17', '18', '19', '20'];
 
@@ -139,31 +207,83 @@ class TrialSpec {
     ('k', '14'),
   ];
 
-  /// Every distinct trial a player can complete. Matches [kTrialCompletionIds]:
-  /// the base kinds, each modifier-point challenge, and each finish-card
-  /// challenge (ace 1 and ace 14 counted separately).
+  /// Gallery / completion list order: easier → harder, categories kept together.
+  /// [TrialKind.oneStock] is last — the harshest race (opponent needs one prize).
+  static const List<TrialKind> galleryBaseOrder = [
+    TrialKind.noModifiers,
+    // Turn clocks: more time → less.
+    TrialKind.fourSeconds,
+    TrialKind.threeSeconds,
+    TrialKind.twoSeconds,
+    // Stocks (1-stock deferred to the end of the whole gallery).
+    TrialKind.fourStocks,
+    TrialKind.twoStocks,
+    // Match countdowns: more time → less.
+    TrialKind.countdown,
+    TrialKind.countdown25,
+    TrialKind.countdown20,
+    // Deck filters.
+    TrialKind.highs,
+    TrialKind.lows,
+    TrialKind.evens,
+    TrialKind.odds,
+    TrialKind.singleDigits,
+    TrialKind.threeCardHand,
+    TrialKind.plusMinusOnly,
+    // Play-relation locks.
+    TrialKind.matchingOnly,
+    TrialKind.doublesOnly,
+    TrialKind.halvesOnly,
+    // Finish requirements.
+    TrialKind.finishWithMod,
+    TrialKind.finishWithPlusMinus,
+    TrialKind.finishByMatching,
+    TrialKind.finishByDoubling,
+    TrialKind.finishByHalving,
+    // Special pools.
+    TrialKind.xlMods,
+    TrialKind.xsMods,
+    TrialKind.xlCards,
+    // Climb / sink clocks.
+    TrialKind.ascendingOdds,
+    TrialKind.ascendingEvens,
+    TrialKind.descendingOdds,
+    TrialKind.descendingEvens,
+  ];
+
+  /// Every distinct trial a player can complete. Matches [kTrialCompletionIds].
+  /// Ordered for the Trial Gallery (see [galleryBaseOrder]); variant categories
+  /// follow, then 1-stock as the finale.
   static List<TrialSpec> get allDistinct => [
-        for (final kind in TrialKind.values)
-          if (kind != TrialKind.modifierPoint &&
-              kind != TrialKind.finalCard &&
-              kind != TrialKind.hexed &&
-              kind != TrialKind.charmed &&
-              kind != TrialKind.binary &&
-              kind != TrialKind.chaotic)
-            TrialSpec(kind),
-        for (final modifier in modifiers) TrialSpec(TrialKind.modifierPoint, modifier: modifier),
+        for (final kind in galleryBaseOrder) TrialSpec(kind),
+        // Score-with mods: regular pool, then exclusive.
+        for (final modifier in modifiers)
+          TrialSpec(TrialKind.modifierPoint, modifier: modifier),
         for (final modifier in exclusiveModifiers)
           TrialSpec(TrialKind.modifierPoint, modifier: modifier),
+        // Score-with cards.
         for (final rank in uniqueCardRanks)
           if (rank != 'a') TrialSpec(TrialKind.finalCard, card: rank),
         const TrialSpec(TrialKind.finalCard, card: 'a', aceValue: 1),
         const TrialSpec(TrialKind.finalCard, card: 'a', aceValue: 14),
-        // 1(4) is a single hexed card: either of its values counts.
-        for (final rank in uniqueCardRanks) TrialSpec(TrialKind.hexed, card: rank),
-        // Likewise 1(4) is one charmed card.
-        for (final rank in uniqueCardRanks) TrialSpec(TrialKind.charmed, card: rank),
-        for (final pair in binaryPairs) TrialSpec(TrialKind.binary, card: pair.$1),
-        for (final rank in uniqueCardRanks) TrialSpec(TrialKind.chaotic, card: rank),
+        // Card gimmicks: blessing → curse → hybrid → chaotic → rushed → winged.
+        for (final rank in uniqueCardRanks)
+          TrialSpec(TrialKind.charmed, card: rank),
+        for (final rank in uniqueCardRanks)
+          TrialSpec(TrialKind.hexed, card: rank),
+        for (final pair in binaryPairs)
+          TrialSpec(TrialKind.binary, card: pair.$1),
+        for (final rank in uniqueCardRanks)
+          TrialSpec(TrialKind.chaotic, card: rank),
+        for (final rank in uniqueCardRanks)
+          TrialSpec(TrialKind.rushed, card: rank),
+        for (final rank in uniqueCardRanks)
+          TrialSpec(TrialKind.winged, card: rank),
+        // Full deck; every card of that parity carries the gimmick.
+        const TrialSpec(TrialKind.rushedOdds),
+        const TrialSpec(TrialKind.wingedEvens),
+        // Boss: opponent is one prize from winning.
+        const TrialSpec(TrialKind.oneStock),
       ];
 
   /// Picks uniformly among [allDistinct], so "Score with +3" and "Score with 7"
@@ -174,7 +294,21 @@ class TrialSpec {
   /// 20s countdown and 2s timer — are left out of the pool.
   static TrialSpec roll(Random random, {bool openingRun = false}) {
     List<TrialSpec> pool;
-    if (kForceChaoticTrialsOnly) {
+    if (forceRushedOddsWingedEvensOnly) {
+      pool = const [
+        TrialSpec(TrialKind.rushedOdds),
+        TrialSpec(TrialKind.wingedEvens),
+      ];
+    } else if (forceWingedTrialsOnly) {
+      pool = [
+        for (final rank in uniqueCardRanks) TrialSpec(TrialKind.winged, card: rank),
+      ];
+    } else if (kForceOneStockTrialsOnly) {
+      pool = const [
+        TrialSpec(TrialKind.oneStock),
+        TrialSpec(TrialKind.xsMods),
+      ];
+    } else if (kForceChaoticTrialsOnly) {
       pool = [
         for (final rank in uniqueCardRanks) TrialSpec(TrialKind.chaotic, card: rank),
       ];
@@ -190,13 +324,9 @@ class TrialSpec {
         TrialSpec(TrialKind.descendingOdds),
         TrialSpec(TrialKind.descendingEvens),
       ];
-    } else if (kForceBinaryTrialsOnly) {
+    } else if (forceBinaryTrialsOnly) {
       pool = [
         for (final pair in binaryPairs) TrialSpec(TrialKind.binary, card: pair.$1),
-        const TrialSpec(TrialKind.ascendingOdds),
-        const TrialSpec(TrialKind.ascendingEvens),
-        const TrialSpec(TrialKind.descendingOdds),
-        const TrialSpec(TrialKind.descendingEvens),
       ];
     } else if (kForceXlTrialsOnly) {
       pool = const [
@@ -207,12 +337,72 @@ class TrialSpec {
       pool = allDistinct;
     }
     if (openingRun) {
-      pool = [
+      final filtered = [
         for (final spec in pool)
           if (!isOpeningRunExcluded(spec.kind)) spec,
       ];
+      // Keep the forced pool when it is itself an opening-run exclusion (1 stock).
+      if (filtered.isNotEmpty) pool = filtered;
     }
     return pool[random.nextInt(pool.length)];
+  }
+
+  /// Two compatible trials for 2X mode. Retries until a valid pair is found.
+  static (TrialSpec, TrialSpec) roll2x(Random random, {bool openingRun = false}) {
+    for (var attempt = 0; attempt < 80; attempt++) {
+      final a = roll(random, openingRun: openingRun);
+      final b = roll(random, openingRun: openingRun);
+      if (trialsCompatible(a, b)) return (a, b);
+    }
+    // Fallback: pick a partner for [a] from the full pool.
+    final a = roll(random, openingRun: openingRun);
+    final pool = [
+      for (final spec in allDistinct)
+        if (!openingRun || !isOpeningRunExcluded(spec.kind))
+          if (trialsCompatible(a, spec)) spec,
+    ];
+    if (pool.isEmpty) {
+      // Extremely unlikely; pair with 3-card hand which conflicts with almost nothing.
+      return (a, const TrialSpec(TrialKind.threeCardHand));
+    }
+    return (a, pool[random.nextInt(pool.length)]);
+  }
+
+  /// Three mutually compatible trials for 2X mode's every-5th milestone.
+  static (TrialSpec, TrialSpec, TrialSpec) roll3x(
+    Random random, {
+    bool openingRun = false,
+  }) {
+    for (var attempt = 0; attempt < 160; attempt++) {
+      final a = roll(random, openingRun: openingRun);
+      final b = roll(random, openingRun: openingRun);
+      final c = roll(random, openingRun: openingRun);
+      if (trialsMutuallyCompatible([a, b, c])) return (a, b, c);
+    }
+    // Fallback: grow a compatible set from the full pool.
+    final pool = [
+      for (final spec in allDistinct)
+        if (!openingRun || !isOpeningRunExcluded(spec.kind)) spec,
+    ];
+    final a = roll(random, openingRun: openingRun);
+    final seconds = [
+      for (final spec in pool)
+        if (trialsCompatible(a, spec)) spec,
+    ]..shuffle(random);
+    for (final b in seconds) {
+      final thirds = [
+        for (final spec in pool)
+          if (trialsCompatible(a, spec) && trialsCompatible(b, spec)) spec,
+      ];
+      if (thirds.isEmpty) continue;
+      return (a, b, thirds[random.nextInt(thirds.length)]);
+    }
+    // Soft axes that almost never conflict with each other.
+    return (
+      const TrialSpec(TrialKind.threeCardHand),
+      const TrialSpec(TrialKind.highs),
+      const TrialSpec(TrialKind.fourSeconds),
+    );
   }
 
   /// The label split around its card or mod value, so the UI can colour the
@@ -233,6 +423,10 @@ class TrialSpec {
         return (prefix: 'Binary ', value: binaryPairLabel(card), isMod: false);
       case TrialKind.chaotic:
         return (prefix: 'Chaotic ', value: hexedCardLabel(card ?? ''), isMod: false);
+      case TrialKind.rushed:
+        return (prefix: 'Rushed ', value: hexedCardLabel(card ?? ''), isMod: false);
+      case TrialKind.winged:
+        return (prefix: 'Winged ', value: hexedCardLabel(card ?? ''), isMod: false);
       default:
         return null;
     }
@@ -249,6 +443,8 @@ class TrialSpec {
         return '4 seconds';
       case TrialKind.twoStocks:
         return '2 stocks';
+      case TrialKind.oneStock:
+        return '1 stock';
       case TrialKind.fourStocks:
         return '4 stocks';
       case TrialKind.evens:
@@ -297,6 +493,8 @@ class TrialSpec {
         return 'Finish by matching';
       case TrialKind.xlMods:
         return 'XL mods';
+      case TrialKind.xsMods:
+        return 'XS mods';
       case TrialKind.xlCards:
         return 'XL cards';
       case TrialKind.binary:
@@ -311,6 +509,14 @@ class TrialSpec {
         return 'Descending Evens';
       case TrialKind.chaotic:
         return 'Chaotic ${hexedCardLabel(card ?? '')}';
+      case TrialKind.rushed:
+        return 'Rushed ${hexedCardLabel(card ?? '')}';
+      case TrialKind.winged:
+        return 'Winged ${hexedCardLabel(card ?? '')}';
+      case TrialKind.rushedOdds:
+        return 'Rushed Odds';
+      case TrialKind.wingedEvens:
+        return 'Winged Evens';
     }
   }
 }
@@ -337,8 +543,16 @@ String modifierLabel(String modifier) {
       return 'Downscale';
     case 'upscale':
       return 'Upscale';
+    case '±0.5':
+      return '±0.5';
+    case '±1':
+      return '±1';
+    case '±2':
+      return '±2';
     case '±4':
       return '±4';
+    case 'shield':
+      return 'Shield';
     default:
       return modifier;
   }
@@ -392,7 +606,142 @@ bool usesSharedTrialClock(TrialKind? kind) =>
 
 /// Harsh openers kept out of a run's first trial.
 bool isOpeningRunExcluded(TrialKind kind) =>
-    kind == TrialKind.countdown20 || kind == TrialKind.twoSeconds;
+    kind == TrialKind.countdown20 ||
+    kind == TrialKind.twoSeconds ||
+    kind == TrialKind.oneStock;
+
+/// Setup / rule slots a trial occupies. 2X pairs must not share any axis.
+enum TrialAxis {
+  stock,
+  turnClock,
+  matchClock,
+  deck,
+  gimmick,
+  playRelation,
+  finish,
+  modDeal,
+  climb,
+  handSize,
+  scoreObjective,
+}
+
+/// Which exclusive setup slots [kind] claims.
+Set<TrialAxis> trialAxes(TrialKind kind) {
+  switch (kind) {
+    case TrialKind.noModifiers:
+      return {TrialAxis.modDeal};
+    case TrialKind.fourSeconds:
+    case TrialKind.threeSeconds:
+    case TrialKind.twoSeconds:
+      return {TrialAxis.turnClock};
+    case TrialKind.countdown:
+    case TrialKind.countdown25:
+    case TrialKind.countdown20:
+      return {TrialAxis.matchClock};
+    case TrialKind.fourStocks:
+      return {TrialAxis.stock, TrialAxis.modDeal};
+    case TrialKind.twoStocks:
+      return {TrialAxis.stock};
+    case TrialKind.oneStock:
+      return {TrialAxis.stock, TrialAxis.modDeal};
+    case TrialKind.evens:
+    case TrialKind.odds:
+    case TrialKind.highs:
+    case TrialKind.lows:
+    case TrialKind.singleDigits:
+    case TrialKind.xlCards:
+      return {TrialAxis.deck};
+    case TrialKind.binary:
+      return {TrialAxis.deck, TrialAxis.gimmick};
+    case TrialKind.hexed:
+    case TrialKind.charmed:
+    case TrialKind.chaotic:
+    case TrialKind.rushed:
+    case TrialKind.winged:
+    case TrialKind.rushedOdds:
+    case TrialKind.wingedEvens:
+      return {TrialAxis.gimmick};
+    case TrialKind.doublesOnly:
+    case TrialKind.halvesOnly:
+    case TrialKind.matchingOnly:
+    case TrialKind.plusMinusOnly:
+      return {TrialAxis.playRelation};
+    case TrialKind.finishWithMod:
+    case TrialKind.finishWithPlusMinus:
+    case TrialKind.finishByDoubling:
+    case TrialKind.finishByHalving:
+    case TrialKind.finishByMatching:
+      return {TrialAxis.finish};
+    case TrialKind.xlMods:
+    case TrialKind.xsMods:
+      return {TrialAxis.modDeal};
+    case TrialKind.modifierPoint:
+      return {TrialAxis.modDeal, TrialAxis.scoreObjective};
+    case TrialKind.finalCard:
+      return {TrialAxis.scoreObjective};
+    case TrialKind.threeCardHand:
+      return {TrialAxis.handSize};
+    case TrialKind.ascendingOdds:
+    case TrialKind.ascendingEvens:
+    case TrialKind.descendingOdds:
+    case TrialKind.descendingEvens:
+      return {TrialAxis.climb};
+  }
+}
+
+/// Whether two trials can run as a simultaneous 2X pair.
+bool trialsCompatible(TrialSpec a, TrialSpec b) {
+  // Same kind always conflicts (including two different hexed ranks).
+  if (a.kind == b.kind) return false;
+  final overlap = trialAxes(a.kind).intersection(trialAxes(b.kind));
+  if (overlap.isNotEmpty) return false;
+  // Climb and shared countdowns both own the turn-clock semantics.
+  final kinds = {a.kind, b.kind};
+  final climb = kinds.any(isClimbTrial);
+  final matchClock = kinds.any(usesSharedTrialClock);
+  if (climb && matchClock) return false;
+  // No-mod pool cannot satisfy "Finish with a mod".
+  if (kinds.contains(TrialKind.noModifiers) &&
+      kinds.contains(TrialKind.finishWithMod)) {
+    return false;
+  }
+  // Relation-every-prize vs a conflicting finish-by rule.
+  if (_relationFinishConflict(a, b) || _relationFinishConflict(b, a)) {
+    return false;
+  }
+  return true;
+}
+
+/// Whether every pair in [specs] is [trialsCompatible].
+bool trialsMutuallyCompatible(List<TrialSpec> specs) {
+  for (var i = 0; i < specs.length; i++) {
+    for (var j = i + 1; j < specs.length; j++) {
+      if (!trialsCompatible(specs[i], specs[j])) return false;
+    }
+  }
+  return true;
+}
+
+bool _relationFinishConflict(TrialSpec relation, TrialSpec finish) {
+  if (!isFinishConditionTrial(finish.kind)) return false;
+  switch (relation.kind) {
+    case TrialKind.doublesOnly:
+      return finish.kind == TrialKind.finishByHalving ||
+          finish.kind == TrialKind.finishByMatching;
+    case TrialKind.halvesOnly:
+      return finish.kind == TrialKind.finishByDoubling ||
+          finish.kind == TrialKind.finishByMatching;
+    case TrialKind.matchingOnly:
+      return finish.kind == TrialKind.finishByDoubling ||
+          finish.kind == TrialKind.finishByHalving;
+    case TrialKind.plusMinusOnly:
+      return finish.kind == TrialKind.finishByDoubling ||
+          finish.kind == TrialKind.finishByHalving ||
+          finish.kind == TrialKind.finishByMatching;
+    default:
+      return false;
+  }
+}
 
 /// Player prize cards at deal. Null keeps the usual three.
 int? playerStockCount(TrialKind kind) {
@@ -407,6 +756,8 @@ int? playerStockCount(TrialKind kind) {
 /// Opponent prize cards. Null keeps the usual three.
 int? opponentStockCount(TrialKind kind) {
   switch (kind) {
+    case TrialKind.oneStock:
+      return 1;
     case TrialKind.twoStocks:
       return 2;
     case TrialKind.fourStocks:
@@ -441,19 +792,29 @@ List<String>? trialModifierPool(TrialKind kind) {
   }
 }
 
-/// True for calculation mods that adjust the play's result (2×, +N, −N, ±4).
+/// Amount for a dual ±N mod (`±4`, `±0.5`, …), or null when not one.
+double? plusMinusAmount(String? modifier) {
+  if (modifier == null || !modifier.startsWith('±')) return null;
+  return double.tryParse(modifier.substring(1));
+}
+
+/// True for calculation mods that adjust the play's result (2×, +N, −N, ±N).
 bool isValueModifier(String modifier) {
-  if (modifier == '2x' || modifier == '±4') return true;
+  if (modifier == '2x' || plusMinusAmount(modifier) != null) return true;
   if (modifier.startsWith('+') || modifier.startsWith('-')) {
     return double.tryParse(modifier.substring(1)) != null;
   }
   return false;
 }
 
+/// Mods selected with a play rather than used instantly (value mods + Shield).
+bool isAttachableModifier(String modifier) =>
+    modifier == 'shield' || isValueModifier(modifier);
+
 /// Applies a value modifier to [value]. Unknown or null leave it unchanged.
-/// ±4 is not applied here — validation tries both +4 and −4.
+/// Dual ±N mods are not applied here — validation tries both +N and −N.
 double applyModifierValue(double value, String? modifier) {
-  if (modifier == null || modifier == '±4') return value;
+  if (modifier == null || plusMinusAmount(modifier) != null) return value;
   if (modifier == '2x') return value * 2;
   if (modifier.startsWith('+')) {
     final n = double.tryParse(modifier.substring(1));
@@ -466,14 +827,105 @@ double applyModifierValue(double value, String? modifier) {
   return value;
 }
 
+/// Applies value mods: additives first (in order), then one 2× if present.
+/// Shield is ignored. ±N must be expanded by the caller into +N/−N.
+double applyModifierStack(double value, List<String> modifiers) {
+  var v = value;
+  var doubleIt = false;
+  for (final m in modifiers) {
+    if (m == '2x') {
+      doubleIt = true;
+      continue;
+    }
+    if (m == 'shield' || plusMinusAmount(m) != null) continue;
+    v = applyModifierValue(v, m);
+  }
+  if (doubleIt) v *= 2;
+  return v;
+}
+
+/// Expands each ±N in [modifiers] into concrete +N / −N stacks.
+List<List<String>> expandPlusMinusModifierStacks(List<String> modifiers) {
+  var stacks = <List<String>>[[]];
+  for (final m in modifiers) {
+    final pm = plusMinusAmount(m);
+    if (pm == null) {
+      for (final stack in stacks) {
+        stack.add(m);
+      }
+      continue;
+    }
+    final label = pm == pm.truncateToDouble() ? '${pm.toInt()}' : '$pm';
+    stacks = [
+      for (final stack in stacks) ...[
+        [...stack, '+$label'],
+        [...stack, '-$label'],
+      ],
+    ];
+  }
+  return stacks;
+}
+
+/// Whether [raw] reaches [target] after applying [modifiers] (±N tries both).
+bool reachesFieldWithModifiers(
+  double raw,
+  double target,
+  List<String> modifiers, {
+  bool allowMatch = false,
+}) {
+  final valueMods = [
+    for (final m in modifiers)
+      if (m == '2x' || isValueModifier(m)) m,
+  ];
+  if (valueMods.isEmpty) {
+    return reachesFieldTarget(raw, target, allowMatch: allowMatch);
+  }
+  for (final stack in expandPlusMinusModifierStacks(valueMods)) {
+    if (reachesFieldTarget(
+      applyModifierStack(raw, stack),
+      target,
+      allowMatch: allowMatch,
+    )) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Field relation after applying value mods (±N tries both signs).
+FieldPlayRelation? fieldRelationWithModifiers(
+  double raw,
+  double lastVal,
+  List<String> modifiers,
+) {
+  final valueMods = [
+    for (final m in modifiers)
+      if (m == '2x' || isValueModifier(m)) m,
+  ];
+  if (valueMods.isEmpty) return fieldPlayRelation(raw, lastVal);
+  FieldPlayRelation? fallback;
+  for (final stack in expandPlusMinusModifierStacks(valueMods)) {
+    final rel = fieldPlayRelation(applyModifierStack(raw, stack), lastVal);
+    if (rel == FieldPlayRelation.doubled || rel == FieldPlayRelation.halved) {
+      return rel;
+    }
+    fallback ??= rel;
+  }
+  return fallback;
+}
+
 /// True when [result] doubles or halves [lastVal] (matching does not count).
 bool reachesDoubleOrHalf(double result, double lastVal) =>
     result == lastVal * 2 || result == lastVal / 2;
 
-/// ±4 succeeds when either adjusted result doubles or halves the field.
+/// Dual ±[amount] succeeds when either adjusted result doubles or halves the field.
+bool pmReachesField(double baseResult, double lastVal, double amount) =>
+    reachesDoubleOrHalf(baseResult + amount, lastVal) ||
+    reachesDoubleOrHalf(baseResult - amount, lastVal);
+
+/// ±4 helper kept for existing call sites / tests.
 bool pm4ReachesField(double baseResult, double lastVal) =>
-    reachesDoubleOrHalf(baseResult + 4, lastVal) ||
-    reachesDoubleOrHalf(baseResult - 4, lastVal);
+    pmReachesField(baseResult, lastVal, 4);
 
 /// Grey-numeral half ranks from Downscale (5.5, 6.5, …).
 bool isHalfValueRank(String value) {
@@ -858,7 +1310,9 @@ Set<String> get kTrialCompletionIds => {
             kind != TrialKind.hexed &&
             kind != TrialKind.charmed &&
             kind != TrialKind.binary &&
-            kind != TrialKind.chaotic)
+            kind != TrialKind.chaotic &&
+            kind != TrialKind.rushed &&
+            kind != TrialKind.winged)
           kind.name,
       for (final modifier in TrialSpec.modifiers) 'point:$modifier',
       for (final modifier in TrialSpec.exclusiveModifiers) 'point:$modifier',
@@ -870,6 +1324,8 @@ Set<String> get kTrialCompletionIds => {
       for (final rank in TrialSpec.uniqueCardRanks) 'charmed:$rank',
       for (final pair in TrialSpec.binaryPairs) 'binary:${pair.$1}',
       for (final rank in TrialSpec.uniqueCardRanks) 'chaotic:$rank',
+      for (final rank in TrialSpec.uniqueCardRanks) 'rushed:$rank',
+      for (final rank in TrialSpec.uniqueCardRanks) 'winged:$rank',
     };
 
 /// Stable id for recording that [spec] has been completed. Null when [spec]
@@ -889,6 +1345,10 @@ String? trialCompletionId(TrialSpec spec) {
       id = 'binary:${spec.card}';
     case TrialKind.chaotic:
       id = 'chaotic:${spec.card}';
+    case TrialKind.rushed:
+      id = 'rushed:${spec.card}';
+    case TrialKind.winged:
+      id = 'winged:${spec.card}';
     default:
       id = spec.kind.name;
   }
@@ -905,11 +1365,47 @@ String? inversionIdForCompletedTrial(TrialSpec spec) {
       return 'card:$card';
     case TrialKind.modifierPoint:
       final modifier = spec.modifier;
-      if (modifier == null || !TrialSpec.modifiers.contains(modifier)) return null;
-      return 'mod:$modifier';
+      if (modifier == null) return null;
+      if (TrialSpec.modifiers.contains(modifier) ||
+          TrialSpec.exclusiveModifiers.contains(modifier)) {
+        return 'mod:$modifier';
+      }
+      return null;
+    case TrialKind.oneStock:
+      return 'mod:shield';
     default:
       return null;
   }
+}
+
+/// Single-rank card gimmicks (not parity-wide rushedOdds / wingedEvens).
+bool isSingleCardGimmick(TrialKind kind) {
+  switch (kind) {
+    case TrialKind.charmed:
+    case TrialKind.hexed:
+    case TrialKind.chaotic:
+    case TrialKind.rushed:
+    case TrialKind.winged:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/// Affected rank for a single-card gimmick trial, or null.
+String? singleCardGimmickRank(TrialSpec? spec) =>
+    spec != null && isSingleCardGimmick(spec.kind) ? spec.card : null;
+
+/// Appends [extra] copies of [rank] to [base] and shuffles.
+List<String> withExtraRankCopies(
+  List<String> base,
+  String rank, {
+  int extra = 2,
+  required Random random,
+}) {
+  final deck = <String>[...base, for (var i = 0; i < extra; i++) rank];
+  deck.shuffle(random);
+  return deck;
 }
 
 /// The cursed card rank of a Hexed trial, or null for any other trial.
@@ -977,6 +1473,80 @@ class ChaoticCard {
     return InversionEquip.cardMatches('card:$r', value, isJoker: isJoker);
   }
 }
+
+/// The rushed card rank of a single-card Rushed trial, or null otherwise.
+String? rushedRank(TrialSpec? spec) =>
+    spec?.kind == TrialKind.rushed ? spec!.card : null;
+
+/// True when [spec] is the all-odds Rushed trial.
+bool isRushedOddsTrial(TrialSpec? spec) => spec?.kind == TrialKind.rushedOdds;
+
+/// True when [card] is the designated [rank] (ace matches 1/14/a).
+bool cardMatchesTrialRank(String card, String? rank) {
+  if (rank == null) return false;
+  return InversionEquip.cardMatches('card:$rank', card, isJoker: card == 'jkr');
+}
+
+/// Odd parity for Rushed Odds (ace as 1). Jokers and the 14-ace are excluded.
+bool cardMatchesOddParity(String card) {
+  final v = card.toLowerCase();
+  if (v == 'jkr' || v == '0.5' || v == '14') return false;
+  if (v == 'a' || v == '1') return true;
+  for (final rank in TrialSpec.oddRanks) {
+    if (rank == 'a') continue;
+    if (cardMatchesTrialRank(card, rank)) return true;
+  }
+  return false;
+}
+
+/// Even parity for Winged Evens (ace as 14). Jokers and the 1-ace are excluded.
+bool cardMatchesEvenParity(String card) {
+  final v = card.toLowerCase();
+  if (v == 'jkr' || v == '0.5' || v == '1') return false;
+  if (v == 'a' || v == '14') return true;
+  for (final rank in TrialSpec.evenRanks) {
+    if (rank == 'a') continue;
+    if (cardMatchesTrialRank(card, rank)) return true;
+  }
+  return false;
+}
+
+/// The card currently rushed on screen. Red face with cream type.
+/// [allOdds] paints every odd card (Rushed Odds trial).
+class RushedCard {
+  static String? rank;
+  static bool allOdds = false;
+
+  static bool matches(String value, {bool isJoker = false}) {
+    if (allOdds) return !isJoker && cardMatchesOddParity(value);
+    final r = rank;
+    if (r == null) return false;
+    return InversionEquip.cardMatches('card:$r', value, isJoker: isJoker);
+  }
+}
+
+/// The winged card rank of a single-card Winged trial, or null otherwise.
+String? wingedRank(TrialSpec? spec) =>
+    spec?.kind == TrialKind.winged ? spec!.card : null;
+
+/// True when [spec] is the all-evens Winged trial.
+bool isWingedEvensTrial(TrialSpec? spec) =>
+    spec?.kind == TrialKind.wingedEvens;
+
+/// The card currently winged on screen. Blue→lavender diagonal with cream type.
+/// [allEvens] paints every even card (Winged Evens trial).
+class WingedCard {
+  static String? rank;
+  static bool allEvens = false;
+
+  static bool matches(String value, {bool isJoker = false}) {
+    if (allEvens) return !isJoker && cardMatchesEvenParity(value);
+    final r = rank;
+    if (r == null) return false;
+    return InversionEquip.cardMatches('card:$r', value, isJoker: isJoker);
+  }
+}
+
 
 /// The inverted card and modifier worn in matches. One of each.
 class InversionEquip {
@@ -1052,7 +1622,7 @@ bool trialObjectiveMet(TrialSpec spec, {required bool scoredWithMod, required bo
 const int kLuckyStocks = 4;
 
 /// Effect kinds Lucky Mode can roll. Each game picks two distinct kinds.
-enum LuckyEffectKind { charmed, hexed, chaotic, binary }
+enum LuckyEffectKind { charmed, hexed, chaotic, binary, rushed, winged }
 
 /// One Lucky Mode effect: a kind plus its card (or Binary even-face).
 class LuckyEffect {
@@ -1071,6 +1641,10 @@ class LuckyEffect {
         return 'Chaotic ';
       case LuckyEffectKind.binary:
         return 'Binary ';
+      case LuckyEffectKind.rushed:
+        return 'Rushed ';
+      case LuckyEffectKind.winged:
+        return 'Winged ';
     }
   }
 
@@ -1081,6 +1655,8 @@ class LuckyEffect {
       case LuckyEffectKind.charmed:
       case LuckyEffectKind.hexed:
       case LuckyEffectKind.chaotic:
+      case LuckyEffectKind.rushed:
+      case LuckyEffectKind.winged:
         return hexedCardLabel(card);
     }
   }
@@ -1091,14 +1667,23 @@ class LuckyEffect {
 
   static LuckyEffect? fromJson(Map<dynamic, dynamic>? data) {
     if (data == null) return null;
-    final kindName = data['kind']?.toString();
+    var kindName = data['kind']?.toString();
     final card = data['card']?.toString();
     if (kindName == null || card == null || card.isEmpty) return null;
+    // Legacy rename: Magnetic → Winged.
+    if (kindName == 'magnetic') kindName = 'winged';
     for (final kind in LuckyEffectKind.values) {
       if (kind.name == kindName) return LuckyEffect(kind, card);
     }
     return null;
   }
+}
+
+/// Migrates persisted trial ids from the Magnetic → Winged rename.
+String migrateTrialCompletionId(String id) {
+  if (id == 'magneticEvens') return 'wingedEvens';
+  if (id.startsWith('magnetic:')) return 'winged:${id.substring('magnetic:'.length)}';
+  return id;
 }
 
 LuckyEffect _rollLuckyEffect(LuckyEffectKind kind, Random rng) {
@@ -1109,6 +1694,8 @@ LuckyEffect _rollLuckyEffect(LuckyEffectKind kind, Random rng) {
     case LuckyEffectKind.charmed:
     case LuckyEffectKind.hexed:
     case LuckyEffectKind.chaotic:
+    case LuckyEffectKind.rushed:
+    case LuckyEffectKind.winged:
       final ranks = TrialSpec.uniqueCardRanks;
       return LuckyEffect(kind, ranks[rng.nextInt(ranks.length)]);
   }
@@ -1163,4 +1750,59 @@ String? luckyCardOf(List<LuckyEffect> effects, LuckyEffectKind kind) {
     if (effect.kind == kind) return effect.card;
   }
   return null;
+}
+
+/// Completion ids for every per-card trial of [kind] (Charmed, Hexed, …).
+Set<String> gimmickTrialCompletionIds(TrialKind kind) {
+  switch (kind) {
+    case TrialKind.binary:
+      return {for (final pair in TrialSpec.binaryPairs) 'binary:${pair.$1}'};
+    case TrialKind.charmed:
+    case TrialKind.hexed:
+    case TrialKind.chaotic:
+    case TrialKind.rushed:
+    case TrialKind.winged:
+      return {for (final rank in TrialSpec.uniqueCardRanks) '${kind.name}:$rank'};
+    case TrialKind.rushedOdds:
+    case TrialKind.wingedEvens:
+      return {kind.name};
+    default:
+      return const {};
+  }
+}
+
+/// Whether [completed] includes every trial id for the gimmick [kind].
+bool completedEveryGimmickTrial(Set<String> completed, TrialKind kind) {
+  final ids = gimmickTrialCompletionIds(kind);
+  return ids.isNotEmpty && completed.containsAll(ids);
+}
+
+/// Per-card gimmicks rolled in 3X Arcade. A card may carry up to two at once.
+enum ArcadeGimmick { charmed, hexed, binary, chaotic, winged, rushed }
+
+/// Chance each gimmick kind is independently rolled onto a 3X Arcade draw.
+const double kArcadeGimmickChance = 0.02;
+
+/// Max distinct gimmicks on one 3X Arcade card.
+const int kArcadeGimmickMax = 2;
+
+/// Rolls 3X Arcade tags for [baseCard]. Binary may rewrite the face to a hybrid.
+({String card, Set<ArcadeGimmick> gimmicks}) rollArcadeDealtCard(
+  String baseCard,
+  Random random, {
+  double chance = kArcadeGimmickChance,
+  int max = kArcadeGimmickMax,
+}) {
+  final kinds = List<ArcadeGimmick>.from(ArcadeGimmick.values)..shuffle(random);
+  final gimmicks = <ArcadeGimmick>{};
+  for (final kind in kinds) {
+    if (gimmicks.length >= max) break;
+    if (random.nextDouble() < chance) gimmicks.add(kind);
+  }
+  var card = baseCard;
+  if (gimmicks.contains(ArcadeGimmick.binary)) {
+    final pair = TrialSpec.binaryPairs[random.nextInt(TrialSpec.binaryPairs.length)];
+    card = binaryCardId(pair.$1, pair.$2);
+  }
+  return (card: card, gimmicks: gimmicks);
 }

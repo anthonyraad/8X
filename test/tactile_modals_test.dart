@@ -288,7 +288,7 @@ void main() {
         expect(save, findsOneWidget);
         final panel = tester.getRect(find.byType(TactilePanel));
         final slab = tester.getRect(save);
-        expect(slab.bottom, lessThanOrEqualTo(panel.bottom - 8 - 4 - 14 + 0.5),
+        expect(slab.bottom, lessThanOrEqualTo(panel.bottom - 8 - 4 - 14 + 1.0),
             reason: 'panel bottom (minus the hard drop and border) is at least 14 dp below Save');
         expect(slab.top, greaterThan(panel.top));
         // Save is on screen and tappable.

@@ -17,6 +17,10 @@ class TactilePalette {
   static const Color playLavender = Color(0xFFC4A3FF);
   /// Deeper violet than [playLavender], for the home Trials slab (ink label 4.9:1).
   static const Color trialsViolet = Color(0xFFA978F5);
+  /// Soft light blue: left/top 135° half of the home 2X Trials slab (with violet).
+  static const Color trials2xBlue = Color(0xFF8BB8E8);
+  /// Yellow-orange: left/top 135° half of the home 3X Arcade slab (with [sky]).
+  static const Color arcade3xOrange = Color(0xFFFF9A2E);
   /// Brighter seafoam for the home Play slab (ink label contrast 11.3:1).
   static const Color playSeafoam = Color(0xFF74F2D2);
   /// Pale wash of [playSeafoam], for a previously completed trial's condition box.
@@ -39,6 +43,14 @@ class TactilePalette {
   /// Face of a charmed card in a Charmed trial (cream type on this).
   static const Color charmedSeafoam = Color(0xFF3FB68B);
 
+  /// Face of a rushed card (cream type on this).
+  static const Color rushedRed = Color(0xFFFF3131);
+
+  /// Winged card diagonal gradient (top-left → bottom-right).
+  static const Color wingedLightBlue = Color(0xFFD6F3FF);
+  static const Color wingedBlue = Color(0xFF24AEFF);
+  static const Color wingedLavender = Color(0xFF99A7FF);
+
   /// Chaotic card cloudy pattern: purple / dark grey / light grey / light blue.
   static const Color chaoticPurple = Color(0xFF6C2BD9);
   static const Color chaoticDarkGrey = Color(0xFF2E2E36);
@@ -47,6 +59,8 @@ class TactilePalette {
 
   /// Face of an XL card (15-20): grey slab with cream type.
   static const Color xlGrey = Color(0xFF6A6478);
+  /// Soft grey slab fill (Settings Leaderboard), readable with ink labels.
+  static const Color softGrey = Color(0xFFC9C3D1);
 
   /// Corner brackets on card backs stay black, as on the real card backs.
   static const Color bracket = Color(0xFF15111C);
@@ -61,7 +75,7 @@ class TactilePalette {
       case 3:
         return orange;
       case 4:
-        return const Color(0xFFC99A00);
+        return const Color(0xFF0D9488);
       case 5:
       case 13:
         return const Color(0xFF1FA463);
@@ -170,17 +184,40 @@ class TactilePalette {
     }
     canvas.drawRRect(body, Paint()..color = fill);
     if (splitFill != null) {
-      // Bottom-right diagonal half, from the top-right corner to the bottom-left.
       canvas.save();
       canvas.clipRRect(body);
-      canvas.drawPath(
-        Path()
-          ..moveTo(body.right, body.top)
-          ..lineTo(body.right, body.bottom)
-          ..lineTo(body.left, body.bottom)
-          ..close(),
-        Paint()..color = splitFill,
-      );
+      if (cssAngle) {
+        // Same upright 135° diagonal as [paintCelBands] gloss/shade (x + y = mid).
+        final r = body.outerRect;
+        final mid = (r.width + r.height) / 2;
+        final a = mid <= r.width
+            ? Offset(r.left + mid, r.top)
+            : Offset(r.right, r.top + (mid - r.width));
+        final b = mid <= r.height
+            ? Offset(r.left, r.top + mid)
+            : Offset(r.left + (mid - r.height), r.bottom);
+        final path = Path()..moveTo(a.dx, a.dy);
+        if (a.dy == r.top && a.dx < r.right) path.lineTo(r.right, r.top);
+        path.lineTo(r.right, r.bottom);
+        if (b.dy == r.bottom && b.dx < r.right) {
+          path.lineTo(b.dx, b.dy);
+        } else {
+          path.lineTo(r.left, r.bottom);
+          path.lineTo(b.dx, b.dy);
+        }
+        path.close();
+        canvas.drawPath(path, Paint()..color = splitFill);
+      } else {
+        // Card-face split: bottom-right half across the opposite diagonal.
+        canvas.drawPath(
+          Path()
+            ..moveTo(body.right, body.top)
+            ..lineTo(body.right, body.bottom)
+            ..lineTo(body.left, body.bottom)
+            ..close(),
+          Paint()..color = splitFill,
+        );
+      }
       canvas.restore();
     }
     paintCelBands(canvas, body,
